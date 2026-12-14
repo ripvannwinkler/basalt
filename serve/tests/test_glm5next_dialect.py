@@ -206,6 +206,10 @@ class Template(unittest.TestCase):
                     {"role": "user", "content": "two"}]
         self.assertIn(THINK + THINK_END, render(messages, add_generation_prompt=False))
 
+    def test_enable_thinking_false_closes_the_generation_think_block(self):
+        self.assertTrue(render(MESSAGES, enable_thinking=False).endswith("<|assistant|>" + THINK + THINK_END))
+        self.assertTrue(render(MESSAGES, enable_thinking=True).endswith("<|assistant|>" + THINK))
+
 
 class Switches(unittest.TestCase):
     """The frontend's switches as this template names them."""

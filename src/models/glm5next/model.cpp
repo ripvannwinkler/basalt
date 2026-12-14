@@ -502,12 +502,13 @@ bool GlmModel::open_mmproj(vision::Mmproj& mp, std::string& err) const {
         err = "this pack carries no vision projector (convert with --mmproj)";
         return false;
     }
-    if (mp.open(pack_.vision, err, "glm5v")) return true;
+    if (mp.open(pack_.vision, err, "glm5next")) return true;
     std::string err2;
-    if (mp.open(pack_.vision, err2, "glm5next")) {
+    if (mp.open(pack_.vision, err2, "glm5v")) {
         err.clear();
         return true;
     }
+    if (!err2.empty()) err += "; " + err2;
     return false;
 }
 

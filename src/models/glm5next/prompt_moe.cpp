@@ -443,9 +443,9 @@ void PromptMoe::products(int il, int T, const uint8_t* blobs, const void* const*
     p.dst = gu_;
     p.ld_dst = p.w_rows;
     ctx_.run(p, stream_);
-    if (clamp > 0.f && (F % 4) == 0) {
+    const bool nvfp4 = el.gu_type == GGML_TYPE_NVFP4;
+    if ((clamp > 0.f || nvfp4) && (F % 4) == 0) {
         mmq::ClampedTails tails;
-        const bool nvfp4 = el.gu_type == GGML_TYPE_NVFP4;
         if (nvfp4) {
             tails.ptrs = reinterpret_cast<const uint8_t* const*>(w_gu);
             tails.blobs = blobs;
@@ -454,7 +454,8 @@ void PromptMoe::products(int il, int T, const uint8_t* blobs, const void* const*
             tails.bounds = bounds;
             tails.n = nb;
         }
-        mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rows, F, clamp, stream_, nvfp4 ? &tails : nullptr);
+        mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rows, F, clamp, stream_, nvfp4 ? &tails : nullptr,
+                                     /*exact_exp=*/clamp <= 0.f);
     } else {
         if (clamp > 0.f)
             kernels::swiglu_clamped(gu_, gu_ + F, clamp, h_, rows, F, 2 * (int64_t) F, stream_);

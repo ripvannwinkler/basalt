@@ -270,6 +270,17 @@ class GlmParser:
         return out
 
 
+class _GlmTemplate(frontend.ChatTemplate):
+    """Closes the template's generation `<think>` with `</think>` when `enable_thinking=False`."""
+
+    def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
+               **kwargs) -> str:
+        text = super().render(messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
+        if add_generation_prompt and kwargs.get("enable_thinking") is False and text.endswith(THINK):
+            return text + THINK_END
+        return text
+
+
 class Glm5Next(Dialect):
     name = "glm5next"
     # generation_config.json's eos_token_id [154820, 154827, 154829] in this vocabulary: the end of a reply, and the
@@ -304,7 +315,7 @@ class Glm5Next(Dialect):
         return out
 
     def template(self, source):
-        return frontend.ChatTemplate(source)
+        return _GlmTemplate(source)
 
     def parser(self, thinking, tools, stream_tools=True):
         return GlmParser(thinking=thinking, tools=tools, stream_tools=stream_tools)
