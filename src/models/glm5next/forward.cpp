@@ -162,16 +162,15 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
     // its link is still copying in). A block is the tier's window, not the prompt chunk's, so these do not grow with
     // the window: they are not part of what grow() allocates and prefillp::window_units bounds.
     if (model_.tier()) {
+        const size_t ex_scr_bytes = expert_scratch_bytes(model_.pack(), E, geo_.n_ff_exp, kMaxSumRows);
         if (!ck(cudaMalloc(&x_q8_, kernels::native_q8_1_bytes(E, kExpertRows)), "expert activations", err) ||
-            !ck(cudaMalloc(&ex_scr_, kernels::native_expert_scratch_bytes(kMaxSumRows, geo_.n_ff_exp)),
-                "expert scratch", err) ||
+            !ck(cudaMalloc(&ex_scr_, ex_scr_bytes), "expert scratch", err) ||
             !ck(cudaMalloc(reinterpret_cast<void**>(&ex_rows_), (size_t) kMaxSumRows * E * sizeof(float)),
                 "expert rows", err) ||
             !ck(cudaMalloc(reinterpret_cast<void**>(&plan_dev_[0]), sizeof(ExpertPlan)), "expert plan", err) ||
             !ck(cudaMalloc(reinterpret_cast<void**>(&plan_dev_[1]), sizeof(ExpertPlan)), "expert plan 2", err))
             return;
-        held_bytes_ += kernels::native_q8_1_bytes(E, kExpertRows) +
-                       kernels::native_expert_scratch_bytes(kMaxSumRows, geo_.n_ff_exp) +
+        held_bytes_ += kernels::native_q8_1_bytes(E, kExpertRows) + ex_scr_bytes +
                        (uint64_t) kMaxSumRows * E * sizeof(float) + 2 * sizeof(ExpertPlan);
         // The word the sums of blocks whose rows the CPU pool or a second card fill queue behind. The card spins on
         // it in host memory, mapped like the rows those writers land.
@@ -701,7 +700,7 @@ uint64_t forward_footprint_bytes(const Geometry& g, const Pack& p, bool wide) {
     uint64_t bytes = kQ8Slack;
     if (kqmax > 0) bytes += kernels::native_q8_1_bytes(kqmax, kMmvqCols);
     bytes += kernels::native_q8_1_bytes(g.n_embd, kExpertRows);
-    bytes += kernels::native_expert_scratch_bytes(kMaxSumRows, g.n_ff_exp);
+    bytes += expert_scratch_bytes(p, g.n_embd, g.n_ff_exp, kMaxSumRows);
     bytes += (uint64_t) kMaxSumRows * g.n_embd * sizeof(float);
     bytes += 2 * sizeof(ExpertPlan);
     bytes += prompt_moe_fixed_bytes(p);

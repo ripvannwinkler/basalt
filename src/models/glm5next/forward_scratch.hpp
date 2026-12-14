@@ -2,9 +2,15 @@
 #pragma once
 
 #include "models/glm5next/forward.hpp"
+#include "models/glm5next/pack.hpp"
+
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -15,6 +21,25 @@ inline bool ck(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
     err = std::string("glm5next forward: ") + what + ": " + cudaGetErrorString(e);
     return false;
+}
+
+/// GLM-5.3-Flash's experts as the pack stores them: the native quantized formats the tier's own kernels read, or the
+/// EXL3/Trellis codecs, which decode against fp32 activations instead of a q8_1 block.
+inline bool is_exl3_type(int t) {
+    return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
+}
+
+/// The device scratch the grouped experts' kernels need: the native kernels' own, or the larger EXL3 block when a layer
+/// of either the model or its drafter carries such experts (the tier sends them through exl3_expert_grouped).
+inline size_t expert_scratch_bytes(const Pack& p, int n_embd, int n_ff_exp, int max_sum_rows) {
+    size_t b = kernels::native_expert_scratch_bytes(max_sum_rows, n_ff_exp);
+    for (const ExpertLayer& e : p.experts)
+        if (e.blob_bytes && is_exl3_type(e.gu_type))
+            b = std::max(b, kernels::exl3_expert_scratch_bytes(max_sum_rows, n_embd, n_ff_exp));
+    for (const ExpertLayer& e : p.mtp_experts)
+        if (e.blob_bytes && is_exl3_type(e.gu_type))
+            b = std::max(b, kernels::exl3_expert_scratch_bytes(max_sum_rows, n_embd, n_ff_exp));
+    return b;
 }
 
 /// The per-window scratch, sized for a window of at most `cap` tokens. Every pointer is a device block.
