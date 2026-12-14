@@ -41,6 +41,10 @@ void register_adapter(std::unique_ptr<ModelAdapter> a) {
     table()[name] = std::move(a);
 }
 
+void register_alias(const std::string& key, std::unique_ptr<ModelAdapter> a) {
+    table()[key] = std::move(a);
+}
+
 const ModelAdapter* find_adapter(const std::string& arch) {
     const auto it = table().find(arch);
     return it == table().end() ? nullptr : it->second.get();

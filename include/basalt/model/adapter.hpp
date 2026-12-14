@@ -664,6 +664,10 @@ public:
 /// Registry of adapters by architecture name. Registration is explicit (`models::register_builtin_models()`
 /// from the program's main), so linking order never decides what exists.
 void register_adapter(std::unique_ptr<ModelAdapter> a);
+/// Files `a` under `key` as well, while it keeps answering as its own `arch()`: a pack converted from a GGUF keeps
+/// that file's `general.architecture` (glm5-next for glm5next, hy_v4_flash for hy4flash), and the flag table only
+/// knows the model's own name, so an adapter registered as the GGUF string alone loses every per-model flag.
+void register_alias(const std::string& key, std::unique_ptr<ModelAdapter> a);
 /// Null when no adapter has that architecture.
 const ModelAdapter* find_adapter(const std::string& arch);
 std::vector<std::string> adapter_names();

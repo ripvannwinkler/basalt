@@ -104,7 +104,7 @@ std::unique_ptr<model::ModelAdapter> make_adapter() {
     // A pack converted from the release's GGUF keeps that file's `general.architecture` (glm5-next) in its gguf_kv,
     // which is what the registry looks an adapter up by; the same adapter answers to it. Packs this converter writes
     // carry kArch and need no alias.
-    if (model::find_adapter(kGgufArch) == nullptr) model::register_adapter(std::make_unique<Adapter>(kGgufArch));
+    if (model::find_adapter(kGgufArch) == nullptr) model::register_alias(kGgufArch, std::make_unique<Adapter>(kArch));
     return std::make_unique<Adapter>(kArch);
 }
 

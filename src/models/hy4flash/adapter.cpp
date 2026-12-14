@@ -164,7 +164,7 @@ private:
 std::unique_ptr<model::ModelAdapter> make_adapter() {
     // The test pack made from the AngelSlim GGUF keeps that file's `general.architecture` (hy_v4_flash) in its gguf_kv, which is
     // what the registry looks an adapter up by; the same adapter answers to it. Packs written with hy4flash need no alias.
-    if (model::find_adapter(kGgufArch) == nullptr) model::register_adapter(std::make_unique<Adapter>(kGgufArch));
+    if (model::find_adapter(kGgufArch) == nullptr) model::register_alias(kGgufArch, std::make_unique<Adapter>("hy4flash"));
     return std::make_unique<Adapter>("hy4flash");
 }
 
