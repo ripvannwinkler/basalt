@@ -16,9 +16,9 @@ bool Request::starts_with(const std::vector<int32_t>& pre, const std::vector<Img
 
 // ---- a reply the model wrote in other pieces than the tokenizer cuts it into: the client sends it back unchanged,
 // the prompt is tokenized canonically, and the ids stop matching inside the reply. Where a conversation this request
-// can continue (the live one, or an idle slot's) holds ids that spell exactly the bytes of the prompt's next tokens,
-// ending on a prompt token boundary, the held ids stand for those tokens: the request continues them instead of
-// reading the reply again from a checkpoint (and leaving a copy of the conversation behind in another slot).
+// can continue (the live one, an idle slot's, or a checkpoint's) holds ids that spell exactly the bytes of the prompt's
+// next tokens, ending on a prompt token boundary, the held ids stand for those tokens: the request continues them
+// instead of reading the reply again (and leaving a copy of the conversation behind in another slot).
 // Pictures inside the respelled span cannot be matched; ones after its end stay in the prompt tail.
 void Request::respell_prompt() {
     if (geni || ppl != nullptr || !runtime_.text_tokenizer_note.empty()) return;
@@ -36,10 +36,22 @@ void Request::respell_prompt() {
         }
     };
     if (runtime_.live_ok && runtime_.live_imgs.empty()) offer(runtime_.live, own_slot);
+    // A checkpoint can be the start of this prompt even when the live conversation is not: the client resends
+    // an earlier reply unchanged, the model wrote it in other pieces, and the live ids diverge inside a later
+    // reply (or the client drops the model's thinking there).  The checkpoint's ids end before the divergence.
+    for (const ConvCheckpoint& c : runtime_.checks)
+        if (c.imgs.empty()) offer(c.ids, own_slot);
     if (!in_slot && runtime_.slots_share_cells())
         for (int b = 0; b < (int) runtime_.bs.size(); ++b) {
             const BSlot& sl = runtime_.bs[(size_t) b];
             if (b != own_slot && !sl.active && sl.cached && sl.cvec == want_cvec && sl.imgs.empty()) offer(sl.ids, b);
+        }
+    if (!in_slot && runtime_.slots_copy_checkpoints())
+        for (int b = 0; b < (int) runtime_.bs.size(); ++b) {
+            const BSlot& sl = runtime_.bs[(size_t) b];
+            if (b == own_slot || (!sl.active && !sl.cached) || sl.cvec != want_cvec) continue;
+            for (const ConvCheckpoint& c : sl.checks)
+                if (c.imgs.empty()) offer(c.ids, b);
         }
     if (best == nullptr) return;
     const int64_t first_image = runtime_.req_imgs.empty() ? -1 : runtime_.req_imgs.front().start;

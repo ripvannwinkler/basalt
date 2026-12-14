@@ -20,17 +20,23 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
         out[b].held = (int64_t) h->size();
         const int64_t n = (int64_t) prompt.size();
         const int64_t shared = shared_start(prompt.data(), n, h->data(), (int64_t) h->size());
+        const bool respell = !media && text_tokenizer_note.empty();
         int64_t match = slot_cover(prompt.data(), n, h->data(), (int64_t) h->size(), shared,
-                                   !media && text_tokenizer_note.empty(), bytes);
+                                   respell, bytes);
         // a checkpoint the prompt continues: the slot's canonical history, past the reply the model wrote in tokens
-        // the client never sends back (its thinking), so the ids part but the bytes of the reply do not.  Counted only
-        // inside what the slot's ids share, so a system prompt both conversations start with names neither.
+        // the client never sends back (its thinking), so the ids part but the bytes of the reply do not.  Match the
+        // checkpoint's ids like a held conversation, including respelling when it is cut into other pieces.
         const auto& cks = b == 0 && slot0_solo() && live_ok && !live.empty() ? checks : bs[b].checks;
         for (const ConvCheckpoint& c : cks) {
             const int64_t cl = (int64_t) c.ids.size();
-            if (cl > match && cl <= shared && cl < n &&
-                basalt::core::conversation_ids_equal(c.ids.data(), c.ids.size(), prompt.data()))
-                match = cl;
+            if (cl <= match || cl >= n) continue;
+            bool fits = false;
+            if (respell && c.imgs.empty()) {
+                const HeldMeet m = meet_held(prompt.data(), n, c.ids.data(), cl, true, bytes);
+                fits = m.held == cl && m.resume < n;
+            }
+            if (!fits && basalt::core::conversation_ids_equal(c.ids.data(), c.ids.size(), prompt.data())) fits = true;
+            if (fits) match = cl;
         }
         out[b].match = match;
         out[b].turn = !media && match > 0 && match < out[b].held &&

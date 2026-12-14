@@ -107,6 +107,33 @@ void test_slot_meets_turn() {
     // 4. Full match (match == held == 6): turn is false (already a full cover)
     auto mf = rt.slot_meets({1, 2, 3, 4, 5, 6, 9}, /*media=*/false);
     CHECK(mf[0].match == 6 && mf[0].held == 6 && !mf[0].turn);
+
+    // 5. A checkpoint past a divergence of the live ids still matches: the slot's held ids changed inside a
+    // later reply (e.g. it was respelled), while the checkpoint keeps the prompt's canonical prefix.
+    rt.bs.resize(5);
+    rt.bs[3].cached = true;
+    rt.bs[3].ids = {1, 2, 7, 8, 5, 6};
+    rt.bs[3].checks = {
+        make_cp(ConvCheckpoint::kRoot, {1, 2}),
+        make_cp(ConvCheckpoint::kTurnEnd, {1, 2, 3, 4}),
+    };
+    auto mc = rt.slot_meets({1, 2, 3, 4, 9}, /*media=*/false);
+    CHECK(mc[3].match == 4 && mc[3].held == 6 && mc[3].turn);
+
+    // 6. A checkpoint whose ids were cut into other pieces than the prompt's tokenizer: same bytes, respelled.
+    std::string terr;
+    CHECK(rt.text_tokenizer.load("{\"\":0,\"a\":1,\"b\":2,\"ab\":3,\"<m>\":4,\"c\":5}", "a b",
+                                 "[1,1,1,1,3,1]", terr));
+    rt.bs[4].cached = true;
+    rt.bs[4].ids = {0, 1, 2, 4, 5, 5, 5};
+    rt.bs[4].checks = {
+        make_cp(ConvCheckpoint::kRoot, {0}),
+        make_cp(ConvCheckpoint::kTurnEnd, {0, 1, 2, 4}),
+    };
+    auto mr2 = rt.slot_meets({0, 3, 4, 5, 5}, /*media=*/false);
+    CHECK(mr2[4].match == 4 && mr2[4].held == 7 && mr2[4].turn);
+    auto mmr = rt.slot_meets({0, 3, 4, 5, 5}, /*media=*/true);
+    CHECK(mmr[4].match == 1 && !mmr[4].turn);
 }
 
 }  // namespace
