@@ -13,9 +13,6 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/core/device_copy.hpp"          // device_copy, a parked conversation's cells
 #include "basalt/core/gpu_mem_info.hpp"         // gpu_mem_info, the card room a window is sized from
-#include "basalt/core/on_device.hpp"
-#include "basalt/vision/mmproj.hpp"
-#include "basalt/vision/preprocess.hpp"
 #include "basalt/core/conversation_cache.hpp"   // ConversationKv, what a parked conversation keeps by position
 #include "basalt/core/checkpoint_regions.hpp"   // RunningState
 #include "basalt/kernels/sampler.hpp"
@@ -38,19 +35,30 @@ namespace basalt::models::glm5next {
 
 GlmSession::GlmSession(GlmModel& model, const CacheDims& dims, uint64_t context, int n_seq, std::string& err)
     : model_(model), device_(model.device()), dims_(dims), context_(context), n_seq_(n_seq), n_vocab_(model.desc().n_vocab) {
-    if (cudaStreamCreate(&stream_) != cudaSuccess) {
-        err = "glm5next session: cannot create CUDA stream";
+    // The CUDA result is named rather than interpreted: the session builds right after the tiers have committed
+    // their host pins, so a failure deferred from that phase surfaces at the next checked call (#2733, #2350) and
+    // reads as a stream or memory problem only because the code is dropped.
+    const cudaError_t e_stream = cudaStreamCreate(&stream_);
+    if (e_stream != cudaSuccess) {
+        int at = -1;
+        if (cudaGetDevice(&at) != cudaSuccess) at = -1;   // the card the call ran on; unknown if that query failed
+        err = std::string("glm5next session: cannot create CUDA stream: ") + cudaGetErrorString(e_stream) +
+              " (code " + std::to_string((int) e_stream) + "), current device " + std::to_string(at) +
+              ", model device " + std::to_string(device_);
         return;
     }
     if (!caches_.alloc(dims, context, n_seq, err)) return;
     const size_t n_logits = (size_t) n_vocab_;
-    const cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&logits_), n_logits * sizeof(float));
-    if (e != cudaSuccess) {
-        err = "glm5next session: out of device memory for logits";
+    const cudaError_t e_logits = cudaMalloc(reinterpret_cast<void**>(&logits_), n_logits * sizeof(float));
+    if (e_logits != cudaSuccess) {
+        err = std::string("glm5next session: the logits allocation was refused: ") + cudaGetErrorString(e_logits) +
+              " (code " + std::to_string((int) e_logits) + ")";
         return;
     }
-    if (cudaMalloc(reinterpret_cast<void**>(&pick_), (size_t) kExpertRows * sizeof(int32_t)) != cudaSuccess) {
-        err = "glm5next session: out of device memory for the sampled pick";
+    const cudaError_t e_pick = cudaMalloc(reinterpret_cast<void**>(&pick_), (size_t) kExpertRows * sizeof(int32_t));
+    if (e_pick != cudaSuccess) {
+        err = std::string("glm5next session: the sampled pick allocation was refused: ") +
+              cudaGetErrorString(e_pick) + " (code " + std::to_string((int) e_pick) + ")";
         return;
     }
     basalt::log::info("basalt glm5next session", "context=%llu n_seq=%d caches=%llu bytes", (unsigned long long) context,
@@ -58,7 +66,6 @@ GlmSession::GlmSession(GlmModel& model, const CacheDims& dims, uint64_t context,
 }
 
 GlmSession::~GlmSession() {
-    images_done();
     forward_.reset();   // the pass queues on this session's stream, so it goes before the stream does
     if (logits_) cudaFree(logits_);
     if (pick_) cudaFree(pick_);
@@ -582,105 +589,6 @@ model::Result GlmSession::prefill_chunk(const model::PrefillRequest& r) {
         if (r.progress) r.progress(done + piece);
         // The read ends here and cannot be continued, which is all `stop` asks of a model that finishes a window.
         if (r.stop && r.stop()) return {model::Status::Ok, ""};
-    }
-    return {model::Status::Ok, ""};
-}
-
-model::Result GlmSession::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
-                                       model::ImageGrid& grid) {
-    std::string err;
-    const core::OnDevice here(device_);
-    vision::Image img;
-    if (!vision::decode_image(data, bytes, img, err)) return {model::Status::Error, err};
-    core::ExpertTier* t0 = model_.tier();
-    const auto above_floor = [&] {
-        size_t free_b = 0, total_b = 0;
-        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return true;
-        return !t0 || free_b >= t0->free_floor();
-    };
-    const auto lend = [&] {
-        if (!t0) return false;
-        cudaStreamSynchronize(stream_);
-        t0->lend_all();
-        return true;
-    };
-    if (!vis_) {
-        cudaStreamSynchronize(stream_);
-        vis_borrowed_ = true;
-        if (t0) t0->shrink();
-        vision::Mmproj mp;
-        if (!model_.open_mmproj(mp, err)) { images_done(); return {model::Status::Error, err}; }
-        vis_ = std::make_unique<VisionEncoder>();
-        bool loaded = vis_->init(mp, model_.vision_blas(), err);
-        if (!loaded && lend()) {
-            vis_ = std::make_unique<VisionEncoder>();
-            err.clear();
-            loaded = vis_->init(mp, model_.vision_blas(), err);
-        }
-        if (!loaded) { images_done(); return {model::Status::Error, err}; }
-        vis_merge_ = mp.hp().merge;
-        vis_min_pixels_ = mp.hp().min_pixels;
-        for (int c = 0; c < 3; ++c) {
-            vis_mean_[c] = mp.hp().mean[c];
-            vis_std_[c] = mp.hp().std[c];
-        }
-        if (vis_->width() != model_.geo().n_embd) {
-            images_done();
-            return {model::Status::Error, "glm5next: vision projector width differs from model embedding width"};
-        }
-    }
-    const VisionPlan pl = plan_image(img.w, img.h, vis_merge_, vis_min_pixels_);
-    bool room = vis_->reserve(pl, err) && above_floor();
-    if (!room && lend()) {
-        err.clear();
-        room = vis_->reserve(pl, err) && above_floor();
-    }
-    if (!room) {
-        if (err.empty()) err = "glm5next: not enough free device memory for the image encoder above the VRAM reserve";
-        images_done();
-        return {model::Status::Error, err};
-    }
-    std::vector<float> patches;
-    image_patches(img, pl, vis_mean_, vis_std_, patches);
-    if (!vis_->encode(patches, pl, rows, err)) { images_done(); return {model::Status::Error, err}; }
-    n_rows = pl.n_tokens();
-    grid = {pl.lw, pl.lh};
-    return {};
-}
-
-void GlmSession::images_done() {
-    if (!vis_ && !vis_borrowed_) return;
-    const core::OnDevice here(device_);
-    if (stream_) cudaStreamSynchronize(stream_);
-    vis_.reset();
-    if (!vis_borrowed_) return;
-    vis_borrowed_ = false;
-    if (core::ExpertTier* t = model_.tier()) {
-        std::string e;
-        if (!t->reclaim(e, true)) basalt::log::warn("basalt glm5next", "VRAM expert tier stays closed: %s", e.c_str());
-        t->grow();
-    }
-}
-
-model::Result GlmSession::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) {
-    if (n_rows <= 0) return {model::Status::Refused, "glm5next: an empty image embedding block"};
-    std::string err;
-    GlmForward* f = forward(err);
-    if (!f) return {model::Status::Error, err};
-    open_ring(f, n_rows);
-    const int cap = window_cap();
-    if (cap <= 0)
-        return {model::Status::Refused,
-                "glm5next: the free device memory does not carry even one prompt token's window"};
-    if (pos == 0) {
-        caches_.reset(0, stream_);
-        if (core::ExpertTier* t = model_.tier()) t->forget_use();
-    }
-    const int E = model_.geo().n_embd;
-    for (int done = 0; done < n_rows; done += cap) {
-        const int piece = std::min(cap, n_rows - done);
-        if (!f->run_embeddings(0, rows + (size_t) done * E, piece, pos + done, err))
-            return {model::Status::Error, err};
     }
     return {model::Status::Ok, ""};
 }

@@ -7,8 +7,6 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
-#include "basalt/kernels/cpu/exl3_cpu.hpp"
-#include "basalt/kernels/exl3_kernels.hpp"
 #include "models/glm5next/model.hpp"
 #include "models/glm5next/cache.hpp"
 #include "models/glm5next/prefill_plan.hpp"      // window_bytes/kMaxChunk: what a prompt's window costs beside the homes
@@ -161,18 +159,13 @@ bool GlmModel::check_expert_layouts(std::string& err) {
     }
     // One entry per model layer, positional: the tier and the forward pass both index by layer, and a pack whose
     // layout stops listing before the last layer (a trailing layer with no experts) still has to have a row there.
-    auto expert_supported = [&](int gu_t, int d_t) {
-        const bool exl3 = kernels::cpu::exl3_supported(gu_t) || kernels::cpu::stq_pair_supported(gu_t);
-        return exl3 ? kernels::exl3_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp)
-                    : kernels::native_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp);
-    };
     elayouts_.assign((size_t) g.n_model_layers(), {});
     for (int l = 0; l < g.n_model_layers(); ++l) {
         const ExpertLayer& e = l < (int) pack_.experts.size() ? pack_.experts[(size_t) l] : kNoExperts;
         if (!e.blob_bytes) continue;   // a dense lead layer routes to none
         const std::string types = std::string(ggml_type_name((uint32_t) e.gu_type)) + " gate/up, " +
                                   ggml_type_name((uint32_t) e.d_type) + " down";
-        if (!expert_supported(e.gu_type, e.d_type)) {
+        if (!kernels::native_expert_supported(e.gu_type, e.d_type, g.n_embd, g.n_ff_exp)) {
             err = "glm5next: layer " + std::to_string(l) + "'s experts (" + types + ", " + std::to_string(g.n_embd) +
                   " x " + std::to_string(g.n_ff_exp) +
                   ") have no grouped kernel for the card to compute them from a device blob";
@@ -199,7 +192,7 @@ bool GlmModel::check_expert_layouts(std::string& err) {
                                   ggml_type_name((uint32_t) e.d_type) + " down";
         const kernels::NativeExpertLayout L = kernels::native_expert_layout(
             e.gu_type, e.d_type, g.n_embd, g.n_ff_exp, dl < (int) g.clamp_exp.size() ? g.clamp_exp[(size_t) dl] : 0.f);
-        if (!expert_supported(e.gu_type, e.d_type)) {
+        if (!kernels::native_expert_supported(e.gu_type, e.d_type, g.n_embd, g.n_ff_exp)) {
             basalt::log::warn("basalt glm5next",
                               "blk.%d's experts (%s, %lld x %lld) have no grouped kernel for the card; the drafter "
                               "would have to compute them on the CPU pool alone",
@@ -307,8 +300,6 @@ model::Result GlmModel::plan(const model::LoadRequest& req, core::LoadPlan& read
     req_.sessions = 1;
     cache_bytes_ = cache_bytes(dims, (uint64_t) context, 1);
     footprint_ = forward_footprint_bytes(g, pack_, wide_windows_asked());
-    if (req_.vision && pack_.vision.bytes > 0 && !vision_blas_.open(err))
-        return {model::Status::Error, "glm5next: " + err};
     if (!ensure_tier(reads, err)) return {model::Status::Error, "glm5next: " + err};
     // A drafter that cannot open its tier is a loss of speed, not of correctness: every draft the engine would verify
     // simply never happens, and the pass says so once at load.
@@ -352,6 +343,7 @@ core::ExpertTierSpec GlmModel::tier_spec() const {
     s.route_prior = req_.route.prior;
     s.vram_reserve_mib = req_.vram_reserve_mib;
     s.peer_reserve_mib = req_.peer_reserve_mib;
+    s.peer_reserves_mib = req_.peer_reserves_mib;
     s.expert_cache = req_.expert_cache;
     s.resident_budget = req_.resident_budget;
     s.pool_workers = req_.pool_workers;
@@ -495,14 +487,6 @@ model::Result GlmModel::attach(const model::LoadRequest&, std::vector<std::uniqu
 const DevTensor* GlmModel::tensor(const std::string& name) const {
     auto it = dev_.find(name);
     return it == dev_.end() ? nullptr : &it->second;
-}
-
-bool GlmModel::open_mmproj(vision::Mmproj& mp, std::string& err) const {
-    if (pack_.vision.empty() || pack_.vision.bytes == 0) {
-        err = "this pack carries no vision projector (convert with --mmproj)";
-        return false;
-    }
-    return mp.open(pack_.vision, err, {"glm5next", "glm5v"});
 }
 
 }  // namespace basalt::models::glm5next

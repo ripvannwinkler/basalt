@@ -87,7 +87,9 @@ class GlmParser:
     def _commit(self, out: list) -> None:
         """Close the current argument: a string stays as written, anything else the schema's type reads it as."""
         text = "".join(self._raw_parts).strip("\n")
-        if self.schema and self.schema.get("type") != "string":
+        if frontend._string_object_union(self.schema):
+            value = frontend._decode_param(text, self.schema)
+        elif self.schema and self.schema.get("type") != "string":
             try:
                 value = json.loads(text)
             except ValueError:
@@ -270,17 +272,6 @@ class GlmParser:
         return out
 
 
-class _GlmTemplate(frontend.ChatTemplate):
-    """Closes the template's generation `<think>` with `</think>` when `enable_thinking=False`."""
-
-    def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
-               **kwargs) -> str:
-        text = super().render(messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
-        if add_generation_prompt and kwargs.get("enable_thinking") is False and text.endswith(THINK):
-            return text + THINK_END
-        return text
-
-
 class Glm5Next(Dialect):
     name = "glm5next"
     # generation_config.json's eos_token_id [154820, 154827, 154829] in this vocabulary: the end of a reply, and the
@@ -288,7 +279,6 @@ class Glm5Next(Dialect):
     stop_texts = ("<|endoftext|>", "<|user|>", "<|observation|>")
     reasoning_close = "</think>"                              # closes a <think> the model left open
     call_newlines = 1                             # one newline between the answer and the first call, none inside
-    in_engine_vision = True
     image_pad = "<|image|>"                       # the pad the template's emit_image() writes, between its own pair
     image_start = "<|begin_of_image|>"
     video_pad = "<|video|>"
@@ -315,7 +305,7 @@ class Glm5Next(Dialect):
         return out
 
     def template(self, source):
-        return _GlmTemplate(source)
+        return frontend.ChatTemplate(source)
 
     def parser(self, thinking, tools, stream_tools=True):
         return GlmParser(thinking=thinking, tools=tools, stream_tools=stream_tools)

@@ -108,10 +108,6 @@ void Mmproj::release() {
 Mmproj::~Mmproj() { release(); }
 
 bool Mmproj::open(const core::FileRange& range, std::string& err, const char* projector) {
-    return open(range, err, {projector});
-}
-
-bool Mmproj::open(const core::FileRange& range, std::string& err, std::initializer_list<const char*> projectors) {
     release();
     hp_ = {};
     projector_.clear();
@@ -182,19 +178,8 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, std::initializ
         kv[key] = read_value(c, t);
     }
     if (!c.ok) return fail("truncated GGUF metadata");
-    bool proj_ok = false;
-    for (const char* p : projectors) {
-        if (p && proj_type == p) { proj_ok = true; break; }
-    }
-    if (arch != "clip" || !proj_ok) {
-        std::string want;
-        for (const char* p : projectors) {
-            if (!p) continue;
-            if (!want.empty()) want += "/";
-            want += p;
-        }
-        return fail("not a " + want + " projector (architecture '" + arch + "', projector '" + proj_type + "')");
-    }
+    if (arch != "clip" || proj_type != projector)
+        return fail(std::string("not a ") + projector + " projector (architecture '" + arch + "', projector '" + proj_type + "')");
     auto num = [&](const char* k, double def, bool must = true) {
         auto it = kv.find(k);
         if (it == kv.end() || !it->second.num || !std::isfinite(it->second.d)) {
@@ -221,7 +206,7 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, std::initializ
                           kv.count("clip.vision.projector.scale_factor") ? int_param("clip.vision.projector.scale_factor", 2, false) : 2,
                           false);
     hp_.min_pixels = int_param("clip.vision.image_min_pixels", 0, false);
-    projector_ = proj_type;
+    projector_ = projector;
     hp_.proj = int_param("clip.vision.projection_dim", 0);
     hp_.eps = (float) num("clip.vision.attention.layer_norm_epsilon", 1e-6, false);
     hp_.rope_theta = (float) num("clip.vision.rope.freq_base", 0, false);
