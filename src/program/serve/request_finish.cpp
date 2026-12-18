@@ -180,6 +180,12 @@ Flow Request::complete() {
                 sl.decode_timing->first_tokens = sl.produced;
             }
             sl.sum_prompt = prompt_txt;
+            sl.sum_prompt_tokens = n;
+            sl.sum_prompt_reused = resume;
+            sl.sum_prompt_read_n = read_n;
+            sl.sum_prompt_ms = prompt_ms;
+            sl.sum_prompt_read_ms = read_ms;
+            sl.sum_cancelled = cancelled;
             sl.sum_ms = decode_ms;
             sl.sum_drafts_accepted = draft_accepted;
             sl.sum_drafts_offered = draft_offered;

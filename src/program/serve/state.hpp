@@ -482,11 +482,16 @@ public:
         std::string sum_prompt;
         double sum_ms = 0;
         int64_t sum_drafts_accepted = 0, sum_drafts_offered = 0, sum_hits = 0, sum_lookups = 0, sum_offloaded = 0;
+        // the prompt clause's figures for the summary at the slot's end, where a deferred read's time joins them
+        int64_t sum_prompt_tokens = 0, sum_prompt_reused = 0, sum_prompt_read_n = 0;
+        double sum_prompt_ms = 0, sum_prompt_read_ms = 0;
+        bool sum_cancelled = false;
         // a short prompt the slot reads in its windows (Request::defer_read): the prompt tokens after `x`, fed as forced
         // rows, and the position of the turn checkpoint in that read (-1: none)
         std::vector<int32_t> pend;
         int64_t pend_check = -1;
         bool pend_anchor = false;   ///< that turn checkpoint becomes the chain's anchor (ConversationCheckpoint::anchor)
+        double pend_ms = 0;   ///< the time the slot's windows spent reading that deferred prompt, for BDONE
         // the decode gap warnings (decode_gaps.hpp): the gap from this slot's previous emit.  Admission does
         // `sl = BSlot{}`, which resets these: the first window after admission is never judged
         bool gap_armed = false;

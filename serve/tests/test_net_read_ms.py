@@ -140,5 +140,43 @@ class EmptyRead(unittest.TestCase):
         self.assertEqual(t["prompt_n"], 20)
 
 
+class DeferredShortRead(unittest.TestCase):
+    """A short prompt tail folded into a slot's decode windows reports its read time on BDONE: it belongs to the
+    prompt read, not the decode, so the admission's stamp-sized prompt_ms does not become an absurd prefill rate."""
+
+    def test_bdone_fold_time_joins_the_prompt_read(self):
+        e = engine(batch=1)
+        last0 = e.last
+        carry, first = [0, 0, 0], []
+        e._parse_done("DONE 0 20 0.1 0.0 stop 0 0 12 0 0 0 0 0.0 8 0 0 0.1")
+        e._carry_run(carry, first, last0, False)
+        e._bdone_last("BDONE 0 4 stop 13.1 0 0 1 0 0 0 0 5.0".split())
+        e._carry_run(carry, first, last0, True)
+        self.assertEqual(e.read_ms, 5.1)
+        self.assertEqual(e.net_read, (5.1, 8))
+        self.assertEqual(e.last["prompt_ms"], 5.1)
+        self.assertEqual(e.last["read_ms"], 5.1)
+        self.assertAlmostEqual(e.last["decode_ms"], 8.1)
+        t = request_timings(20, 4, e.last)
+        self.assertEqual(t["prompt_n"], 8)
+        self.assertEqual(t["prompt_per_second"], round(8 / 0.0051, 1))
+        self.assertEqual(t["read_per_second"], round(8 / 0.0051, 1))
+        self.assertEqual(t["predicted_ms"], 8.1)
+        self.assertEqual(t["predicted_per_second"], round(4 / 0.0081, 1))
+
+    def test_an_older_bdone_leaves_the_read_alone(self):
+        e = engine(batch=1)
+        last0 = e.last
+        carry, first = [0, 0, 0], []
+        e._parse_done("DONE 0 20 40.0 0.0 stop 0 0 12 0 0 0 0 0.0 8 0 0 12.5")
+        e._carry_run(carry, first, last0, False)
+        e._bdone_last("BDONE 0 4 stop 13.1 0 0 1 0 0 0 0".split())   # no deferred-read field
+        e._carry_run(carry, first, last0, True)
+        self.assertEqual(e.read_ms, 40.0)
+        self.assertEqual(e.net_read, (12.5, 8))
+        self.assertEqual(e.last["prompt_ms"], 40.0)
+        self.assertAlmostEqual(e.last["decode_ms"], 13.1)
+
+
 if __name__ == "__main__":
     unittest.main()

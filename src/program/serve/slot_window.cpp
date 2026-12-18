@@ -141,6 +141,7 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
 bool Runtime::slot_window_accept(int b, SlotWin& w) {
     if (w.reading) {   // every row stays; the slot's next token is the prompt's next one
         BSlot& sl = bs[(size_t) b];
+        sl.pend_ms += w.win_ms;
         const int T = w.T;
         sl.ids.insert(sl.ids.end(), w.win.begin(), w.win.end());
         if (sl.sfx)
@@ -462,9 +463,9 @@ void Runtime::end_slot(int b, const char* fin) {
     const SlotTally* tl = stats.slot(b);
     const LookupCounts lc = tl != nullptr ? tl->look : LookupCounts{};
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-    std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld %lld\n", b, (long long) sl.produced, fin, ms,
+    std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld %lld %.1f\n", b, (long long) sl.produced, fin, ms,
                 (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows,
-                (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded, (long long) lc.files);
+                (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded, (long long) lc.files, sl.pend_ms);
     if (sl.decode_timing && sl.windows > 0) {
         const auto& timing = *sl.decode_timing;
         const auto adapt = slot_session(b).decode_adapt_stats();
@@ -481,8 +482,26 @@ void Runtime::end_slot(int b, const char* fin) {
     }
     if (!sl.sum_prompt.empty()) {   // the request's summary, as a solo request prints it
         const double all_ms = sl.sum_ms + ms;
+        std::string prompt_clause = sl.sum_prompt;
+        if (sl.pend_ms > 0) {   // the prompt was read in this slot's windows: its read time joins the prompt clause
+            const double pms = sl.sum_prompt_ms + sl.pend_ms;
+            const double rms = sl.sum_prompt_read_ms + sl.pend_ms;
+            const int64_t fresh = sl.sum_prompt_tokens - sl.sum_prompt_reused;
+            char rtxt[64];
+            if (sl.sum_cancelled)
+                std::snprintf(rtxt, sizeof rtxt, "%lld of %lld", (long long) sl.sum_prompt_read_n, (long long) fresh);
+            else
+                std::snprintf(rtxt, sizeof rtxt, "%lld", (long long) sl.sum_prompt_read_n);
+            char buf[384];
+            std::snprintf(buf, sizeof buf,
+                          "prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s), net read in %.0f ms (%.1f tok/s)",
+                          (long long) sl.sum_prompt_tokens, (long long) sl.sum_prompt_reused, rtxt, pms,
+                          pms > 0 ? 1000.0 * sl.sum_prompt_read_n / pms : 0.0, rms,
+                          rms > 0 ? 1000.0 * sl.sum_prompt_read_n / rms : 0.0);
+            prompt_clause = buf;
+        }
         basalt::log::info("basalt serve", "%s, %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s",
-                          sl.sum_prompt.c_str(), (long long) sl.produced, all_ms, all_ms > 0 ? 1000.0 * sl.produced / all_ms : 0.0,
+                          prompt_clause.c_str(), (long long) sl.produced, all_ms, all_ms > 0 ? 1000.0 * sl.produced / all_ms : 0.0,
                           (long long) (sl.sum_drafts_accepted + sl.drafts_accepted), (long long) (sl.sum_drafts_offered + sl.drafts_offered),
                           sl.checks.size(), std::strcmp(fin, "cancel") == 0 ? " (cancelled)" : "");
         log_expert_counts(sl.sum_hits + lc.hits, sl.sum_lookups + lc.lookups, sl.sum_offloaded + lc.offloaded);

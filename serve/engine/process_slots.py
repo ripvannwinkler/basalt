@@ -117,7 +117,25 @@ class EngineSlots:
             counts.update(hits=int(f[8]), lookups=int(f[9]), offloaded=int(f[10]))
             if len(f) >= 12 and f[11].isdigit():                  # the lookups whose expert came off the SSD
                 counts.update(file_reads=int(f[11]))
-        self.last = {**prev, **counts, "finish": f[3], "decode_ms": float(f[4]),
+        decode_ms = float(f[4])
+        # A short prompt tail the slot read in its windows (`Request::defer_read`) reports that read's time last: the
+        # admission's DONE preceded it, so join it to the prompt read instead of the decode.
+        if len(f) >= 13:
+            try:
+                fold_ms = float(f[12])
+            except ValueError:
+                fold_ms = 0.0
+            if fold_ms > 0:
+                decode_ms = max(0.0, decode_ms - fold_ms)
+                self.read_ms = getattr(self, "read_ms", 0.0) + fold_ms
+                if isinstance(prev.get("prompt_ms"), (int, float)):
+                    prev["prompt_ms"] = float(prev["prompt_ms"]) + fold_ms
+                if isinstance(prev.get("read_ms"), (int, float)):
+                    prev["read_ms"] = float(prev["read_ms"]) + fold_ms
+                prior = self.net_read
+                if prior is not None:
+                    self.net_read = (prior[0] + fold_ms, prior[1])
+        self.last = {**prev, **counts, "finish": f[3], "decode_ms": decode_ms,
                      "generated": int(f[2]) if f[2].isdigit() else self.last.get("generated")}
 
     def _carry_drafts(self, carry: list[int], final: bool):
