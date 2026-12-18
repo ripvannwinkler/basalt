@@ -216,6 +216,7 @@ private:
     float* lp_ = nullptr;
     float* tap_ = nullptr;                   // the last window's rows' final normed states (with a drafter)
     int64_t win_pos_ = 0;                    // the last window's first position and rows
+    int64_t tap_pos0_ = 0;                   // staged first position for residual tapping
     int win_rows_ = 0;
     Drafts ds_;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;

@@ -1,5 +1,6 @@
 // src/models/hy4flash/session_run.cpp - Session row runs: the join body, run_rows and run_body, the layer ranges and stages, the hand-off, positions and the rope table.
 #include "models/hy4flash/session_internal.hpp"
+#include "basalt/kernels/cvec.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -105,7 +106,7 @@ bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows
         ring_ahead(l, R);
         if (!engram(l, pos0, R, tokens, err)) return false;
         if (diag(l) && !g_.swa.empty() && l >= 1) dump("engram_out-" + std::to_string(l), X_, (int64_t) R * 4 * E);
-        if (graphs_ && l >= g_.n_dense) {
+        if (graphs_ && !bk::cvec_tap_active() && l >= g_.n_dense) {
             if (!(bsegs_.empty() ? layer_replayed(l, pos0, R, hc, err) : layer_batched(l, pos0, R, hc, err))) return false;
             continue;
         }
@@ -136,6 +137,8 @@ bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows
             bk::hc_post(mlp2_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
         }
         std::swap(X_, Xn_);
+        if (bk::cvec().covers(l)) bk::cvec_apply_f32(X_, l, R, (int64_t) 4 * E, 4, stream_);
+        if (bk::cvec_tap_active()) bk::cvec_tap_record_f32(X_, l, pos0, R, (int64_t) 4 * E, 4, stream_);
         if (!m_.diag_dump().empty()) dump("l_out-" + std::to_string(l), X_, (int64_t) R * 4 * E);
         if (prefill_live_ && *prefill_live_ && l + 1 < g_.n_layers)
             (*prefill_live_)(prefill_t0_ + (int) ((int64_t) prefill_n_ * (l + 1) / g_.n_layers));
@@ -181,7 +184,7 @@ bool Session::run_layers_range(const int32_t* tokens, int R, int64_t pos0, int l
     for (int l = l_lo; l < l_hi; ++l) {
         ring_ahead(l, R);
         if (!engram(l, pos0, R, tokens, err)) return false;
-        if (graphs_ && l >= g_.n_dense) {
+        if (graphs_ && !bk::cvec_tap_active() && l >= g_.n_dense) {
             if (!layer_batched(l, pos0, R, hc, err)) return false;
             continue;
         }
@@ -208,6 +211,8 @@ bool Session::run_layers_range(const int32_t* tokens, int R, int64_t pos0, int l
             bk::hc_post(mlp2_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
         }
         std::swap(X_, Xn_);
+        if (bk::cvec().covers(l)) bk::cvec_apply_f32(X_, l, R, (int64_t) 4 * E, 4, stream_);
+        if (bk::cvec_tap_active()) bk::cvec_tap_record_f32(X_, l, pos0, R, (int64_t) 4 * E, 4, stream_);
     }
     return true;
 }

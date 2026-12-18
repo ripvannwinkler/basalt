@@ -1,5 +1,6 @@
 // src/models/inkling2/prompt_layer.cpp - the prompt path's layer visit: attention, the experts of each quantization and the peer exchange.
 #include "models/inkling2/prompt_internal.hpp"
+#include "basalt/kernels/cvec.hpp"
 
 namespace basalt::models::inkling2 {
 
@@ -122,6 +123,8 @@ bool Prompt::layer(const Step& s, int rows, int64_t pos0) {
     bk::rms_norm_rows(b().mix, w.ffn_norm, rows, E, g_.rms_eps, b().nrm, strm());
     if (!experts(w, l, rows)) return false;
     post_conv(b().moe, b().pos, w.ffn_post_conv, c.m_ring, b().resid, rows, out, strm());
+    if (bk::cvec().covers(l)) bk::cvec_apply_f32(out, l, rows, E, 1, strm());
+    if (bk::cvec_tap_active()) bk::cvec_tap_record_f32(out, l, pos0, rows, E, 1, strm());
     return true;
 }
 

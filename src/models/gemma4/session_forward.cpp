@@ -3,6 +3,7 @@
 #include "models/gemma4/session_internal.hpp"
 
 #include "basalt/core/device_take.hpp"
+#include "basalt/kernels/cvec.hpp"
 
 namespace basalt::models::gemma4 {
 
@@ -18,6 +19,7 @@ int64_t Session::full_keys_of(int64_t last) {
 // A call's tokens and positions to the card (pos0.., or every row's own in `positions`); returns the full layers'
 // launch bound.
 int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions) {
+    tap_pos0_ = pos0;
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
     const int R = x_->R;
@@ -47,6 +49,10 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
 bool Session::launch_window(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err) {
     const int64_t keys = stage(tokens, rows, pos0, nullptr);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_layers;
+    if (bk::cvec_tap_active()) {
+        body(rows, head, keys, logits_, tap_);
+        return check(err);
+    }
     const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
@@ -194,12 +200,21 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
             if (off) ex.merge(l, rows, x.ids, x.ex_rows, stream_);
             fe.experts = x.ex_rows, fe.weights = x.rw, fe.k = g_.n_used, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
         }
-        if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
-            fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+        const bool steer_l = bk::cvec().covers(l);
+        if (steer_l || bk::cvec_tap_active()) {
+            ffn_end(fe, rows, E, stream_);
+            if (steer_l) bk::cvec_apply_f32(x.x, l, rows, E, 1, stream_);
+            if (bk::cvec_tap_active()) bk::cvec_tap_record_f32(x.x, l, tap_pos0_, rows, E, 1, stream_);
+            if (l + 1 < g_.n_layers) wg::norm_pack(x.x, m_.layer(l + 1).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+            else bk::rms_norm_rows(x.x, m_.output_norm(), rows, E, g_.rms_eps, x.xn, stream_);
         } else {
-            fe.next_w = m_.output_norm(), fe.xn = x.xn;
+            if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
+                fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+            } else {
+                fe.next_w = m_.output_norm(), fe.xn = x.xn;
+            }
+            ffn_end(fe, rows, E, stream_);
         }
-        ffn_end(fe, rows, E, stream_);
     }
     if (tap) cudaMemcpyAsync(tap, x.xn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
     if (head <= 0) return;

@@ -1,5 +1,6 @@
 // src/models/inkling2/session_forward.cpp - a session's forward: scratch allocation, layer visits, the side lanes, the head and the batch's admit and complete.
 #include "models/inkling2/session_internal.hpp"
+#include "basalt/kernels/cvec.hpp"
 
 namespace basalt::models::inkling2 {
 
@@ -358,6 +359,11 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
         }
         experts_finish(ec, mf, rows, k.stream);
     }
+    if (bk::cvec().covers(l)) {
+        bk::cvec_apply_f32(out, l, rows, E, 1, k.stream);
+        if (tap) cudaMemcpyAsync(tap, out, (size_t) rows * (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice, k.stream);
+    }
+    if (bk::cvec_tap_active()) bk::cvec_tap_record_f32(out, l, tap_pos0_, rows, E, 1, k.stream);
 }
 
 // The kernels' segment table of visit cache `slot` in the batch window in flight (none outside one).
@@ -408,6 +414,7 @@ int64_t Session::stage(const int32_t* tokens, const float* emb, int rows, int64_
     const int E = g_.n_embd;
     const size_t RE = (size_t) rows * E;
     const int mr = sh_->max_rows;
+    tap_pos0_ = pos0;
     const int stride = 2 * mr + kSegWords;
     // the tokens, positions, and segment table through a ring of pinned slots
     const int slot = (int) (stage_n_++ % kStage);
@@ -446,7 +453,7 @@ int64_t Session::stage(const int32_t* tokens, const float* emb, int rows, int64_
 // window (its first runs direct, outside a capture).
 bool Session::layers(int rows, int head, int64_t full_keys, std::string& err, bool graphed) {
     if (!drop_stale_read_ahead(err)) return false;
-    if (!graphed) {
+    if (!graphed || bk::cvec_tap_active()) {
         window_cold_ = true;
         body(rows, head, full_keys);
         return true;

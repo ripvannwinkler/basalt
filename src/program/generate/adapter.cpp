@@ -5,6 +5,7 @@
 #include "../serve/session_engine.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/program/cvec_extract.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/progress.hpp"
@@ -524,6 +525,23 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         if (o.stop_eos) stop = o.eos_ids;
         if (started.model->context() != 0) o.max_context = started.model->context();
         if (o.batch > 0) o.batch = (int) started.sessions.size();   // a model may make fewer slots than asked (the memory left)
+        if (o.cvec.active()) {
+            std::vector<int> devs;
+            for (const auto& c : o.gpus.cards) devs.push_back(c.device);
+            if (devs.empty()) devs.push_back(0);
+            bool ran_extract = false;
+            basalt::model::ModelSession& sess0 = *started.sessions.front();
+            std::string cvec_summary, cerr;
+            const bool ok = basalt::program::apply_cvec_with_session(o.cvec, model_file, o.model, adapter, desc.arch,
+                                                                     desc.n_layers, desc.n_embd, desc.n_vocab, 1, devs,
+                                                                     sess0, ran_extract, cvec_summary, cerr);
+            if (ran_extract) {
+                sess0.end_prompt();
+                sess0.kv_trim(0);
+                sess0.between_requests();
+            }
+            if (!ok) return fatal_start_error("control vector / decensor: " + cerr);
+        }
         if (o.serve) return basalt::program::serve::run_session(o, model_file, *adapter, started);
         if (o.diag_batch_check) {   // every session's windows alone from a fresh start against the same windows in company, bitwise
             if (o.tokens.empty()) return fatal_start_error("empty prompt: supply --tokens or --tokens-file");

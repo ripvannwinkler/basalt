@@ -275,11 +275,15 @@ A split or a peer's prompt stage keeps it on every card: each stage applies the 
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `control-vector` | entry or engine | file | off | Flash-Next only. A vector at scale 1. |
-| `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Flash-Next only. Vectors with their scales. |
-| `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
-| `cvec-mode` | entry or engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
-| `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+| `control-vector` | entry or engine | file | off | A vector at scale 1 (all models). |
+| `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Vectors with their scales (all models). |
+| `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Layers it applies to, inclusive. |
+| `cvec-mode` | entry or engine | `add`, `project`, `project-pos` | `add` | `add`: h += s v. `project`: orthogonal subspace projection. `project-pos`: positive half-space projection. |
+| `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Each layer's own direction, or layer L's everywhere. |
+| `decensor` | entry or engine (`[SPEC]`) | `true`, `auto`, `off`, `pull[:FAMILY]`, `hf:REPO:FILE`, or file | off | Runtime refusal-direction projection (all models); `auto` / `true` extracts once and caches to disk. |
+| `decensor-dir` | entry or engine | directory | `~/.cache/llama-decensor` | Directory for cached `--decensor` GGUF maps. |
+| `decensor-repo` | entry or engine | `owner/repo` | off | Hugging Face repo for `--decensor pull`. |
+| `decensor-strength` | entry or engine | number | `1.0` | Linear projection strength for `--decensor`. |
 
 ## Imported Responses history
 

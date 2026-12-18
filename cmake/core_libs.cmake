@@ -126,6 +126,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/router.cu
                         src/kernels/cuda/route_tail_skip.cu
                         src/kernels/cuda/row_norm.cu
+                        src/kernels/cuda/cvec.cu
                         src/kernels/cuda/exl3_kernels.cu
                         src/ngram/ple_reader.cpp)
 # the dense stack's decode-window experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
@@ -134,8 +135,8 @@ set_target_properties(kernels_tile PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_A
 target_include_directories(kernels_tile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(kernels_tile PUBLIC core ${_gpu_runtime_target})
 target_link_libraries(kernels PUBLIC core artifact kernels_tile)
-# the session core: what every model's session answers the same way (a head row's requests)
-add_library(session_core STATIC src/core/head_draws.cpp)
+# the session core: what every model's session answers the same way (a head row's requests, shared cvec/decensor)
+add_library(session_core STATIC src/core/head_draws.cpp src/core/cvec.cpp)
 target_include_directories(session_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(session_core PUBLIC kernels core warnings ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP)
@@ -196,7 +197,7 @@ if(BASALT_PEER_ARCH_FLAGS)
   set_property(SOURCE
       src/models/qwen4exp/kernels/q5k_head.cu
       src/models/qwen4exp/kernels/q80_vhead.cu
-      src/models/qwen4exp/kernels/cvec.cu
+      src/kernels/cuda/cvec.cu
       src/kernels/cuda/native_mmvq.cu
       src/kernels/cuda/native_mmvq_mx.cu
       APPEND PROPERTY COMPILE_OPTIONS ${BASALT_PEER_ARCH_FLAGS})

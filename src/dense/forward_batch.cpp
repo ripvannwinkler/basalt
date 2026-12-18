@@ -1,6 +1,7 @@
 // src/dense/forward_batch.cpp - a batch window of the dense stack: several sessions' rows through the layers in one
 // forward, staged and launched as a graph.
 #include "forward_ops.hpp"
+#include "basalt/kernels/cvec.hpp"
 
 namespace basalt::dense {
 
@@ -95,6 +96,7 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
             if (L.kind == Mixer::Gdn) batch_gdn(m, L, m.gdn_index[(size_t) il], gdn_floats, S, rows, max_n, s);
             else batch_attn(m, L, m.attn_index[(size_t) il], rows, total_tiles, ntl, s);
             win_ffn(m, L, rows, s);
+            if (kernels::cvec().covers(il)) kernels::cvec_apply_bf16(b.x, il, rows, H, s);
         }, s);
         if (m.lb > 0) return;   // the second card of a split has no head
         bool need_xn = !on_wg(w.head.type);

@@ -260,21 +260,33 @@ kv-pool.help = "a model with a KV pool backs every slot's cells from it, each sl
 mtp-max-t.flag = {value = "M", type = "int", min = 0, default = 0, models = ["qwen4exp"]}
 mtp-max-t.help = "cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)"
 mtp-max-t.doc = {type = "integer", default = "0 (= `spec`)", text = "Flash-Next only. Caps the MTP's own windows."}
-control-vector-scaled.flag = {value = "FILE:SCALE[,...]", type = "custom", models = ["qwen4exp"]}
+control-vector-scaled.flag = {value = "FILE:SCALE[,...]", type = "custom"}
 control-vector-scaled.help = "a control vector GGUF on the residual stream (llama.cpp's\nformat; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)"
-control-vector-scaled.doc = {type = "`FILE:SCALE[,...]`", default = "off", text = "Flash-Next only. Vectors with their scales."}
-control-vector.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}
+control-vector-scaled.doc = {type = "`FILE:SCALE[,...]`", default = "off", text = "Vectors with their scales (all models)."}
+control-vector.flag = {value = "FILE", type = "string"}
 control-vector.help_in = "control-vector-scaled"
-control-vector.doc = {type = "file", default = "off", text = "Flash-Next only. A vector at scale 1."}
-control-vector-layer-range.flag = {value = "A B", form = "two", parts = ["start", "end"], type = "custom", models = ["qwen4exp"]}
+control-vector.doc = {type = "file", default = "off", text = "A vector at scale 1 (all models)."}
+control-vector-layer-range.flag = {value = "A B", form = "two", parts = ["start", "end"], type = "custom"}
 control-vector-layer-range.help = "the layers it follows (inclusive; default 1 .. the last)"
-control-vector-layer-range.doc = {type = "`A B`", default = "1 to last layer", text = "Flash-Next only. Layers it applies to, inclusive."}
-cvec-mode.flag = {value = "add|project", type = "choice", choices = ["project", "add"], default = "add", error = "--cvec-mode: add or project, got '{value}'", models = ["qwen4exp"]}
-cvec-mode.help = "h += s v (default) or h -= s (h.v) v with v unit"
-cvec-mode.doc = {type = "`add`, `project`", default = "`add`", text = "Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v."}
-cvec-dir.flag = {value = "per-layer|single:L", type = "custom", default = "per-layer", models = ["qwen4exp"]}
+control-vector-layer-range.doc = {type = "`A B`", default = "1 to last layer", text = "Layers it applies to, inclusive."}
+cvec-mode.flag = {value = "add|project|project-pos", type = "choice", choices = ["project", "add", "project-pos"], default = "add", error = "--cvec-mode: add, project or project-pos, got '{value}'"}
+cvec-mode.help = "h += s v (default), h -= s sum_j (h.d_j) d_j (project), or positive half-space (project-pos)"
+cvec-mode.doc = {type = "`add`, `project`, `project-pos`", default = "`add`", text = "`add`: h += s v. `project`: orthogonal subspace projection. `project-pos`: positive half-space projection."}
+cvec-dir.flag = {value = "per-layer|single:L", type = "custom", default = "per-layer"}
 cvec-dir.help = "each layer's own direction (default) or layer L's everywhere (project)"
-cvec-dir.doc = {type = "`per-layer`, `single:L`", default = "`per-layer`", text = "Flash-Next only. Each layer's own direction, or layer L's everywhere."}
+cvec-dir.doc = {type = "`per-layer`, `single:L`", default = "`per-layer`", text = "Each layer's own direction, or layer L's everywhere."}
+decensor.flag = {value = "[SPEC]", form = "optional", eq = true, type = "custom"}
+decensor.help = "runtime orthogonal-projection refusal removal (freeweights format): bare --decensor or\nauto extracts once and caches to disk; pull[:FAMILY] or hf:REPO:FILE pulls from HF; or PATH.gguf"
+decensor.doc = {type = "`true`, `auto`, `off`, `pull[:FAMILY]`, `hf:REPO:FILE`, or file", default = "off", text = "Runtime refusal-direction projection (all models); `auto` / `true` extracts once and caches to disk."}
+decensor-dir.flag = {value = "DIR", type = "string"}
+decensor-dir.help = "directory for cached --decensor maps (default: LLAMA_DECENSOR_CACHE or ~/.cache/llama-decensor)"
+decensor-dir.doc = {type = "directory", default = "`~/.cache/llama-decensor`", text = "Directory for cached `--decensor` GGUF maps."}
+decensor-repo.flag = {value = "REPO", type = "string"}
+decensor-repo.help = "Hugging Face repo (owner/repo) for --decensor pull"
+decensor-repo.doc = {type = "`owner/repo`", default = "off", text = "Hugging Face repo for `--decensor pull`."}
+decensor-strength.flag = {value = "SCALE", type = "custom", default = 1.0}
+decensor-strength.help = "linear projection strength for --decensor (default 1.0)"
+decensor-strength.doc = {type = "number", default = "`1.0`", text = "Linear projection strength for `--decensor`."}
 prefill.flag = {value = "CHUNK", type = "custom", default = "auto", models = ["qwen4exp"]}
 prefill.help = "batched prompt processing in chunks of CHUNK tokens (default auto); auto = the fewest\nequal chunks of at most 16384 tokens (32768 for packs whose expert blobs\nexceed 1.5 MiB, such as NVFP4), within\nwhat the expert cache can lend (with --resident-experts the lent slots the\nRAM copy backs, else 8192); auto:N (8192, 16384, 32768 or 65536; another N is\nrounded down to one of them, at least 8192) sets the ceiling"
 prefill.doc = {type = "`auto`, `auto:N` (N = 8192, 16384, 32768 or 65536; another N rounds down to one of them, at least 8192), or tokens", default = "`auto`", text = "Flash-Next only. Prompt chunk size."}

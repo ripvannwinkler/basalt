@@ -1,5 +1,6 @@
 // src/models/deepseek41/session_step.cpp - Session single-token stepping: the Engram rows, head and tail enqueue, graph run, step and rewind.
 #include "models/deepseek41/session_internal.hpp"
+#include "basalt/kernels/cvec.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -201,6 +202,8 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
         add(moe_out_, sh_out_, ffn_sum_, (int) n, st);
     }
     hc_post(ffn_sum_, x2_, coef_f_[il & 1], kHcCoef, T, (int) n, x_, st);
+    if (kernels::cvec().covers(il)) kernels::cvec_apply_f32(x_, il, T, (int64_t) 4 * n, 4, st);
+    if (kernels::cvec_tap_active()) kernels::cvec_tap_record_f32(x_, il, pos, T, (int64_t) 4 * n, 4, st);
     dump("l_out", il, pos, x_, 4 * n * sizeof(float));
     return true;
 }
@@ -311,7 +314,8 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router, on each card's stream
     if (split_ && cs_[(size_t) head_].lossy) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);
     const bool graphs =
-        dump_dir_.empty() && op_[(size_t) 0]->graph_capable() && (!split_ || op_[(size_t) head_]->graph_capable());
+        !kernels::cvec_tap_active() && dump_dir_.empty() && op_[(size_t) 0]->graph_capable() &&
+        (!split_ || op_[(size_t) head_]->graph_capable());
     fused_ = graphs;
 
     // Upload 1x embeddings to cur_; layer 0 broadcasts cur_ -> x_ (four streams) on device in parallel with rms_norm.

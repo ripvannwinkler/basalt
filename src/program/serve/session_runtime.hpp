@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/kernels/cvec.hpp"
 #include "session_engine.hpp"
 
 #include "batch_plan.hpp"
@@ -323,7 +324,10 @@ private:
     Flow complete_begin() override;
     Flow make_room() override;
     bool release_room() override;
-    void set_cvec() override { rt_.session().set_control_vector(want_cvec); }
+    void set_cvec() override {
+        basalt::kernels::cvec_set_enabled(want_cvec);
+        rt_.session().set_control_vector(want_cvec);
+    }
     bool checkpoint_mount(const ConvCheckpoint& c) override;
     Flow set_sampling() override;
     Flow read_to(int64_t to) override;

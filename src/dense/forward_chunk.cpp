@@ -1,6 +1,7 @@
 // src/dense/forward_chunk.cpp - a prompt chunk of the dense stack: its start, its layers, its finish, and the block
 // drafter's context from a chunk and from a window.
 #include "forward_ops.hpp"
+#include "basalt/kernels/cvec.hpp"
 
 namespace basalt::dense {
 
@@ -34,7 +35,7 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
     // a drafter: the MTP history takes every row's final hidden state, a block drafter the rows of its target layers.
     // When neither reads them, the last layer leaves only what the session keeps: an attention layer its cells; its FFN
     // is not run.
-    const bool last_read = read_last || st.mtp_kc != nullptr ||
+    const bool last_read = read_last || st.mtp_kc != nullptr || kernels::cvec_tap_active() ||
                            (taps && std::find(taps->target_layers.begin(), taps->target_layers.end(), g.n_layers - 1) !=
                                         taps->target_layers.end());
     // K/V streaming: the next attention layer that attends gets its earlier far cells staged meanwhile
@@ -62,6 +63,8 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
         }
         if (unread) break;
         chunk_ffn(m, L, T, s);
+        if (kernels::cvec().covers(il)) kernels::cvec_apply_bf16(residual(m.cs), il, T, g.n_embd, s);
+        if (kernels::cvec_tap_active()) kernels::cvec_tap_record_bf16(residual(m.cs), il, pos, T, g.n_embd, s);
         if (taps && next_target < taps->target_layers.size() && taps->target_layers[next_target] == il)
             chunk_tap(m, st, T, *taps, next_target++);
     }

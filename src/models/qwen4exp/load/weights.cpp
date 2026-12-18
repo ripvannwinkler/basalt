@@ -1,3 +1,4 @@
+#include "basalt/core/cvec.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -212,14 +213,23 @@ int weights(Context& context) {
         }
         basalt::kernels::mrope_table_set(d_mrope);
     }
-    // before session_init: every graph captured from here on has the vector's kernels where it applies
+    // before session_init: every graph captured from here on has the vector's kernels where it applies.
+    // For --decensor, a warm cache hit / explicit file / remote pull loads here immediately; a cold cache miss
+    // defers auto-extraction until the session's prompt path is ready (before graph warm-up).
     std::string cvec_summary = "0";
-    if (!o.cvec_files.empty()) {
+    if (o.cvec.active()) {
+        std::vector<int> devs;
+        for (const auto& c : o.gpus.cards) devs.push_back(c.device);
+        if (devs.empty()) devs.push_back(0);
+        const basalt::core::WeightRef* wo = wt.find("output.weight");
+        const int64_t n_vocab_q4 = wo != nullptr ? wo->ne1 : 0;
         std::string ce;
-        if (!cli::load_control_vectors(o, g, cvec_summary, ce)) {
+        if (!basalt::core::apply_cvec_or_decensor(o.cvec, *context.model_file, o.model, "qwen4exp", g.n_layers,
+                                                  g.n_embd, n_vocab_q4, g.hc, devs, nullptr, nullptr, cvec_summary, ce)) {
             basalt::log::error("basalt generate", "control vector: %s", ce.c_str());
             return 2;
         }
+        if (cvec_summary.empty()) cvec_summary = "0";
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         basalt::log::error("basalt generate", "--max-context %lld cannot hold %zu prompt + %lld new tokens",

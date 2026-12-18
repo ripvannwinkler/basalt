@@ -14,6 +14,7 @@
 #include "models/deepseek41/engram_rows.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/cvec.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
@@ -217,7 +218,9 @@ public:
         // the layers past the first ratio-1 layer read earlier positions through its compressed rows only, and each looks
         // back one window more than the one before: rows further from the prompt's last token than that need nothing else
         const int yl = skip_layer();
-        cut_ = yl > 0 && rows_after >= 0 ? prefillp::far_below(pos0 + n + rows_after, g_.n_layers, yl, kWindow) : 0;
+        cut_ = (!kernels::cvec_tap_active() && yl > 0 && rows_after >= 0)
+                   ? prefillp::far_below(pos0 + n + rows_after, g_.n_layers, yl, kWindow)
+                   : 0;
         left_rows_ = cut_ > pos0;
         return run_rows(tokens, nullptr, n, pos0, hist, err, next_tokens, next_n);
     }
@@ -852,6 +855,10 @@ private:
                 dump_rows("ffn_shexp", il, pos0 + r1, Tf, cd.sh, n, card);
                 add(cd.moe, cd.sh, cd.sum, (int) (Tf * n), st);
                 hc_post(cd.sum, cd.x2 + (size_t) r1 * 4 * n, coef_f + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x + (size_t) r1 * 4 * n, st);
+                if (kernels::cvec().covers(il))
+                    kernels::cvec_apply_f32(cd.x + (size_t) r1 * 4 * n, il, Tf, (int64_t) 4 * n, 4, st);
+                if (kernels::cvec_tap_active())
+                    kernels::cvec_tap_record_f32(cd.x + (size_t) r1 * 4 * n, il, pos0 + r1, Tf, (int64_t) 4 * n, 4, st);
                 dump_rows("l_out", il, pos0 + r1, Tf, cd.x + (size_t) r1 * 4 * n, 4 * n, card);
                 pre_prev = coef_f;
             }

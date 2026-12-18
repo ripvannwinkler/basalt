@@ -1,4 +1,7 @@
+#include "basalt/program/cvec_extract.hpp"
+#include "basalt/model/adapter.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/program/tokenizer.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -75,6 +78,23 @@ int prefill(Context& context) {
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
                           borrow_bytes)) {
             return fatal_start_error(err);
+        }
+        if (!o.cvec.decensor_spec.empty() && !basalt::kernels::cvec().loaded()) {
+            std::vector<int> devs;
+            for (const auto& c : o.gpus.cards) devs.push_back(c.device);
+            if (devs.empty()) devs.push_back(0);
+            auto tok_fn = basalt::program::make_cvec_tokenizer(*context.model_file, basalt::model::find_adapter("qwen4exp"));
+            auto run_fn = [&](const std::vector<int32_t>& toks, std::string& perr) -> bool {
+                basalt::core::session_zero(ss, g, nullptr, main_cs);
+                std::vector<int64_t> ids64(toks.begin(), toks.end());
+                return prefill.run(ids64.data(), (int64_t) ids64.size(), 0, perr);
+            };
+            std::string derr;
+            if (!basalt::core::apply_cvec_or_decensor(o.cvec, *context.model_file, o.model, "qwen4exp", g.n_layers,
+                                                      g.n_embd, *context.n_vocab, g.hc, devs, tok_fn, run_fn,
+                                                      *context.cvec_summary, derr))
+                return fatal_start_error("decensor: " + derr);
+            basalt::core::session_zero(ss, g, nullptr, main_cs);
         }
         if (!o.mtp.empty()) {
             if (!mtp.bind(wt, &native_head, nullptr, err)) {

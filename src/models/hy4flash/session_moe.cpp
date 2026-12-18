@@ -1,5 +1,6 @@
 // src/models/hy4flash/session_moe.cpp - Session FFN and MoE: tier opening, the MoE head and tail, replayed and batched layers, and the fp4 checks.
 #include "models/hy4flash/session_internal.hpp"
+#include "basalt/kernels/cvec.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -295,6 +296,7 @@ bool Session::layer_replayed(int l, int64_t pos0, int R, const bk::HcPlainArgs& 
     if (!replay(l, R, 2, [&] {
             gemm(T(l, "ffn_routed_up.weight"), lat_out_, moe_out_, g_.n_latent, g_.n_embd, R);
             add_norm_hc_post(moe_out_, sh_, F(l, "post_ffw_norm.weight"), g_.rms_eps, xa, coef_, bk::kHcCoef, R, E, xb, stream_);
+            if (bk::cvec().covers(l)) bk::cvec_apply_f32(xb, l, R, (int64_t) 4 * E, 4, stream_);
         }, err))
         return false;
     std::swap(X_, Xn_);
@@ -343,6 +345,7 @@ bool Session::layer_batched(int l, int64_t pos0, int R, const bk::HcPlainArgs& h
     if (!replay_in(sc_->gbx, m_.batch_rows(), l, Rb, 2, [&] {
             gemm(T(l, "ffn_routed_up.weight"), lat_out_, moe_out_, g_.n_latent, g_.n_embd, Rb);
             add_norm_hc_post(moe_out_, sh_, F(l, "post_ffw_norm.weight"), g_.rms_eps, xa, coef_, bk::kHcCoef, Rb, E, xb, stream_);
+            if (bk::cvec().covers(l)) bk::cvec_apply_f32(xb, l, Rb, (int64_t) 4 * E, 4, stream_);
         }, err))
         return false;
     std::swap(X_, Xn_);

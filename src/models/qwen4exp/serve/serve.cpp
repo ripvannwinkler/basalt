@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/serve.cpp - Flash-Next's engine handed to the shared server: the slots' sessions, the model they
 // belong to, and the checks that run in place of serving.
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/program/cvec_extract.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/model/batch_check.hpp"
@@ -328,6 +329,32 @@ int Engine::serve() {
     if (o.diag_batch_check) {   // the diag drives batch windows over a post-window commit: it never wedges, and it
         warm_dflash2_commit();  // keeps its own memory layout - only the commit kernels' warm runs ahead of it
         return batch_check(started);
+    }
+    // Cold --decensor cache miss: extract refusal basis before capturing solo/batch graphs so every graph
+    // reflects the active projection layers.
+    if (!o.cvec.decensor_spec.empty() && !basalt::kernels::cvec().loaded()) {
+        std::vector<int> devs{0};
+        for (int d : split_devs) devs.push_back(d);
+        if (o.peer_device >= 0) devs.push_back(o.peer_device);
+        for (int d : o.peer_devices) devs.push_back(d);
+        Session& s0 = static_cast<Session&>(*started.sessions[0]);
+        const std::vector<float> usage0 = drive.d.usage;
+        const int64_t cells0 = basalt::core::session_kv_cells(slot_state(0));
+        bool ran_extract = false;
+        std::string derr;
+        const bool ok = basalt::program::apply_cvec_with_session(o.cvec, model_file, o.model, adapter, "qwen4exp",
+                                                                 g.n_layers, g.n_embd, n_vocab, g.hc, devs, s0,
+                                                                 ran_extract, cvec_summary, derr);
+        if (ran_extract) s0.end_prompt();
+        std::string ke;
+        (void) kv_release(slot_state(0), cells0, ke);
+        drive.d.usage = usage0;
+        cudaDeviceSynchronize();
+        (void) cudaGetLastError();
+        if (!ok) {
+            basalt::log::error("basalt serve", "decensor: %s", derr.c_str());
+            return 1;
+        }
     }
     warm_solo_graphs();
     warm_batch_graphs();

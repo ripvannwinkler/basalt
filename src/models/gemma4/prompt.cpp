@@ -4,6 +4,7 @@
 #include "basalt/model/beside.hpp"
 
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/cvec.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
@@ -356,6 +357,8 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             fe.experts = ex_, fe.weights = rw_, fe.k = k, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
         }
         ffn_end(fe, rows, E, st);
+        if (bk::cvec().covers(l)) bk::cvec_apply_f32(x_, l, rows, E, 1, st);
+        if (bk::cvec_tap_active()) bk::cvec_tap_record_f32(x_, l, pos0, rows, E, 1, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == g.n_layers)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
 }

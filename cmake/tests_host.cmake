@@ -105,6 +105,13 @@ target_compile_definitions(file_reads_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_C
 target_link_libraries(file_reads_test PRIVATE platform Threads::Threads)
 basalt_embed_manifest(file_reads_test)
 basalt_cpu_test(NAME file_reads_test COMMAND file_reads_test)
+# freeweights-compatible decensor basis, GGUF round-trip, and multi-dir GPU loader test
+add_executable(decensor_test tests/core/decensor_test.cpp)
+target_include_directories(decensor_test PRIVATE include ${_gpu_include_directories})
+target_link_libraries(decensor_test PRIVATE session_core ${_gpu_runtime_target})
+basalt_embed_manifest(decensor_test)
+basalt_gpu_test(NAME decensor_test COMMAND decensor_test)
+set_tests_properties(decensor_test PROPERTIES TIMEOUT 60)
 # the shared expert tier on a synthetic pack: slots follow a routing stream with an admission threshold (needs a GPU)
 add_executable(expert_tier_test tests/core/expert_tier_test.cpp)
 target_include_directories(expert_tier_test PRIVATE include ${_gpu_include_directories})

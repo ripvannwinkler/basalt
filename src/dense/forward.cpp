@@ -1,5 +1,6 @@
 // src/dense/forward.cpp - a decode window of the dense stack: its commit, its layers' body, and its launch as a graph.
 #include "forward_ops.hpp"
+#include "basalt/kernels/cvec.hpp"
 
 namespace basalt::dense {
 
@@ -51,6 +52,8 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
                      tree ? tree->mask : nullptr);
         }
         win_ffn(m, L, T, s);
+        if (kernels::cvec().covers(il)) kernels::cvec_apply_bf16(b.x, il, T, H, s);
+        if (kernels::cvec_tap_active()) kernels::cvec_tap_record_bf16(b.x, il, pos, T, H, s);
     }, s);
     if (m.lb > 0) return;   // the second card of a split has no head
     const bool need_xn = st.hid != nullptr || !on_wg(w.head.type);
@@ -83,6 +86,10 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     // a one-row window writes the other state buffer (st.alt_ready); the graph is the one of the buffer in use
     st.alt_ready = T == 1 && st.gdn_alt != nullptr;
     st.rec_row = 0;   // a lone window's GDN rows from the window scratch's first row
+    if (kernels::cvec_tap_active()) {
+        window_body(m, st, T, pos, tree);
+        return cuda_ok("dense window", err);
+    }
     cudaGraphExec_t& wg = (tree ? st.tree_wg : st.wg)[st.gdn != st.gdn_first ? 1 : 0][T];
     if (wg) {
         if (const cudaError_t e = core::window_sync::timed_graph_launch(wg, s); e != cudaSuccess) return cuda_fail("dense window graph", e);

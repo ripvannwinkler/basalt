@@ -442,6 +442,7 @@ private:
     int32_t* win_ids_ = nullptr;
     int32_t* visit_layer_ = nullptr;
     int64_t win_pos_ = 0;
+    int64_t tap_pos0_ = 0;
     int win_off_ = 0, win_rows_ = 0;
     std::vector<uint32_t> heat_last_;
     int64_t heat_rows_ = 0;

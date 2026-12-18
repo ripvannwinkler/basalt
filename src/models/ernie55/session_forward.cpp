@@ -1,5 +1,6 @@
 // src/models/ernie55/session_forward.cpp - ERNIE-5.5-Flash session: the forward over rows and over a card's part of the layers.
 #include "models/ernie55/session_internal.hpp"
+#include "basalt/kernels/cvec.hpp"
 
 namespace basalt::models::ernie55 {
 
@@ -81,7 +82,7 @@ bool ErnieSession::forward_part(const int32_t* tokens, int64_t pos0, int T, bool
     // they are captured or replayed): the dense layers of this card's range hold no host work at all and run as
     // one graph of theirs, and every MoE layer runs as two with the host's expert placement between them. A card
     // whose tier is not there (graphs_ off) and a window too wide for the host's plan stay on the plain path.
-    const bool dec_moe = graphs_ && dec_window_ && !use_prompt_moe && T <= kMaxDecodeWindow &&
+    const bool dec_moe = graphs_ && !kernels::cvec_tap_active() && dec_window_ && !use_prompt_moe && T <= kMaxDecodeWindow &&
                          (int64_t) T * g_.n_used <= kLookupK;
     GraphPart dense_part, head_part;
     bool dense_open = false;
@@ -120,6 +121,8 @@ bool ErnieSession::forward_part(const int32_t* tokens, int64_t pos0, int T, bool
                 q8_run(&mlu, 1, g_.n_latent, T);
                 mhc_post(p_sub_out, res, p_mhc_coef, kHcCoef, T, H, res_next, stream_, p_routed_out);
                 std::swap(res, res_next);
+                if (kernels::cvec().covers(l))
+                    kernels::cvec_apply_f32(res, l, T, (int64_t) kHcMult * H, kHcMult, stream_);
                 if (drafter_ && card_ == m_.head_card()) {
                     const int slot = drafter_->feature_slot(l);
                     if (slot >= 0) {
@@ -724,6 +727,10 @@ bool ErnieSession::forward_part(const int32_t* tokens, int64_t pos0, int T, bool
         mhc_post(p_sub_out, res, p_mhc_coef, kHcCoef, T, H, res_next, stream_,
                  moe_layer ? p_routed_out : nullptr);
         std::swap(res, res_next);
+        if (kernels::cvec().covers(l))
+            kernels::cvec_apply_f32(res, l, T, (int64_t) kHcMult * H, kHcMult, stream_);
+        if (kernels::cvec_tap_active())
+            kernels::cvec_tap_record_f32(res, l, pos0, T, (int64_t) kHcMult * H, kHcMult, stream_);
 
         // DSpark feature tap: stream-averaged mHC OUTPUT of each target layer [40, 41, 42] (all on the head card)
         if (drafter_ && card_ == m_.head_card()) {

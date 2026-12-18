@@ -24,6 +24,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/router.hpp"
+#include "basalt/kernels/cvec.hpp"
 #include "basalt/platform/file.hpp"  // pread_all, for one embedding row
 #include "basalt/prefill/moe_mmq.hpp"  // the wide-window product against a packed weight
 
@@ -601,6 +602,10 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
                                  session_.stream());
         if (!mlp(il, s->normed, n_tokens, err)) return false;
         kernels::hc_post(s->ffn_out, other, s->coef_f, kHcCoef, n_tokens, E, x, session_.stream());
+        if (kernels::cvec().covers(il))
+            kernels::cvec_apply_f32(x, il, n_tokens, (int64_t) kHcMult * E, kHcMult, session_.stream());
+        if (kernels::cvec_tap_active())
+            kernels::cvec_tap_record_f32(x, il, pos, n_tokens, (int64_t) kHcMult * E, kHcMult, session_.stream());
         // The block ends where it began: `x` holds the streams its FFN left, and the next block reads `x`. The two
         // hc_posts alternate inside the block - attention reads `x` and writes `other`, the FFN reads `other` and
         // writes `x` - so swapping buffers here would drop this block's FFN out of the residual stream.

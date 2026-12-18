@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "basalt/core/cvec.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/model/flag_defaults.hpp"
 #include "basalt/model/multi_gpu.hpp"
@@ -223,6 +224,8 @@ struct CommonOptions {
     struct LossyFlag {
         std::string flag, effect;
     };
+    /// Shared control vector & runtime decensoring config (basalt/core/cvec.hpp).
+    basalt::core::CvecConfig cvec;
     /// Filled by the model's finish_flags; the start warns about each and --serve reports them (INFO lossy=).
     std::vector<LossyFlag> lossy;
 };

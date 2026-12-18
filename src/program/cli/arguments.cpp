@@ -303,6 +303,74 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         if (code != 0) return code;
         break;
     }
+    case Flag::control_vector: o.cvec.files.push_back({text, 1.0f}); break;
+    case Flag::control_vector_scaled: {
+        std::stringstream list(args.next(row.name));
+        std::string item;
+        while (std::getline(list, item, ',')) {
+            const size_t colon = item.rfind(':');
+            char* end = nullptr;
+            const float sc = colon == std::string::npos ? 0.0f : std::strtof(item.c_str() + colon + 1, &end);
+            if (colon == std::string::npos || colon == 0 || end == item.c_str() + colon + 1 || *end != '\0') {
+                basalt::log::error("basalt", "--control-vector-scaled: expected FILE:SCALE, got '%s'", item.c_str());
+                return 2;
+            }
+            o.cvec.files.push_back({item.substr(0, colon), sc});
+        }
+        break;
+    }
+    case Flag::control_vector_layer_range: {
+        model::FlagValue first, last;
+        int code = 0;
+        if (!model::read_number(row.name, args.next(row.name), model::FlagKind::Int, first, code)) return code;
+        if (!model::read_number(row.name, args.next(row.name), model::FlagKind::Int, last, code)) return code;
+        o.cvec.first = (int) first.number;
+        o.cvec.last = (int) last.number;
+        break;
+    }
+    case Flag::cvec_mode:
+        o.cvec.mode = text == "project"       ? basalt::kernels::kCvecModeProject
+                      : text == "project-pos" ? basalt::kernels::kCvecModeProjectPos
+                                              : basalt::kernels::kCvecModeAdd;
+        break;
+    case Flag::cvec_dir: {
+        const std::string d = args.next(row.name);
+        if (d == "per-layer") o.cvec.single = -1;
+        else if (d.rfind("single:", 0) == 0) {
+            model::FlagValue layer;
+            int code = 0;
+            if (!model::read_number(row.name, d.c_str() + 7, model::FlagKind::Int, layer, code)) return code;
+            o.cvec.single = (int) layer.number;
+        } else {
+            basalt::log::error("basalt", "--cvec-dir: per-layer or single:L, got '%s'", d.c_str());
+            return 2;
+        }
+        break;
+    }
+    case Flag::decensor: {
+        const bool eq = word.size() > 10 && word[10] == '=';
+        std::string val = eq ? word.substr(11) : std::string("auto");
+        if (!eq && args.peek() != nullptr && args.peek()[0] != '-') {
+            val = args.peek();
+            args.take();
+        }
+        if (val == "off" || val == "none" || val == "0" || val == "false") o.cvec.decensor_spec.clear();
+        else o.cvec.decensor_spec = val;
+        break;
+    }
+    case Flag::decensor_dir: o.cvec.decensor_dir = text; break;
+    case Flag::decensor_repo: o.cvec.decensor_repo = text; break;
+    case Flag::decensor_strength: {
+        const char* raw = args.next(row.name);
+        char* end = nullptr;
+        const float sc = std::strtof(raw, &end);
+        if (end == raw || *end != '\0' || !std::isfinite(sc) || sc < 0.0f) {
+            basalt::log::error("basalt", "--decensor-strength needs a finite number >= 0");
+            return 2;
+        }
+        o.cvec.decensor_strength = sc;
+        break;
+    }
     default: {   // a model's own
         int code = 0;
         if (adapter == nullptr || !adapter->apply_flag(row, v, args, o, code)) {
