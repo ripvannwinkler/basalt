@@ -95,7 +95,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     Work& w = m_.batch().w;
     try {
         embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
-        body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true);
+        body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true, -1, segs_.empty() ? 0 : segs_.front().pos);
     } catch (const std::exception& e) {
         err = e.what();
         return false;

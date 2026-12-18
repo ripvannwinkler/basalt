@@ -4,6 +4,7 @@
 
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/cvec.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -55,7 +56,10 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         if (embeds) {
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
-            body(w_, rows, head, keys, true);
+            body(w_, rows, head, keys, true, -1, pos0);
+        } else if (bk::cvec_tap_active()) {   // a tap run launches direct: a captured graph would skip the tap
+            embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+            body(w_, rows, head, keys, true, -1, pos0);
         } else {
             const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
             auto it = graphs_.find(key);
@@ -63,13 +67,13 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                 ok = it->second.launch(stream_, err);
             } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                body(w_, rows, head, keys, true);
+                body(w_, rows, head, keys, true, -1, pos0);
             } else {
                 core::CapturedGraph gr;
                 ok = gr.begin(stream_, err);
                 if (ok) {
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                    body(w_, rows, head, keys, true);
+                    body(w_, rows, head, keys, true, -1, pos0);
                     ok = gr.end(stream_, err) && gr.launch(stream_, err);
                 }
                 if (ok) {
@@ -80,7 +84,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                     graphs_.clear();
                     nocapture_.insert(key);
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                    body(w_, rows, head, keys, true);
+                    body(w_, rows, head, keys, true, -1, pos0);
                     ok = true;
                 }
             }
@@ -308,7 +312,7 @@ void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int r
 // state into w.hn (and the session's tap with `window`), the head over the last `head` rows into the logits. A
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
 // for a product also leave their q8_1 codes in w.xq.
-void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block) {
+void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, int64_t pos0) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
@@ -317,10 +321,33 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     struct Write {
         const float *u = nullptr, *u2 = nullptr, *write = nullptr, *retain = nullptr;
     } pend;
+    int64_t pend_layer = -1;   // the sublayer whose residual write is pending, if it needs the vector or tap after it
+    const auto steer = [&](int64_t layer) {
+        if (bk::cvec().covers(layer))
+            bk::cvec_apply_f32(w.streams, layer, rows, (int64_t) kStreams * E, kStreams, stream_);
+        if (bk::cvec_tap_active()) {
+            if (segs_.empty())
+                bk::cvec_tap_record_f32(w.streams, layer, pos0, rows, (int64_t) kStreams * E, kStreams, stream_);
+            else
+                for (const Seg& sg : segs_)
+                    bk::cvec_tap_record_f32(w.streams + (size_t) sg.row0 * kStreams * E, layer, sg.pos, sg.rows,
+                                            (int64_t) kStreams * E, kStreams, stream_);
+        }
+    };
+    const auto commit = [&]() {
+        stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, nullptr, 0, eps, rows, E, stream_);
+        pend = {};
+        if (pend_layer >= 0) {
+            if (bk::cvec().covers(pend_layer) || bk::cvec_tap_active()) steer(pend_layer);
+            pend_layer = -1;
+        }
+    };
     const auto step = [&](StreamRead a, StreamRead b, int n) {
+        if (pend_layer >= 0 && (bk::cvec().covers(pend_layer) || bk::cvec_tap_active())) commit();
         const StreamRead rd[2] = {a, b};
         stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
         pend = {};
+        pend_layer = -1;
     };
     const auto& blocks = m_.blocks();
     const size_t first = only_block < 0 ? 0 : (size_t) only_block;
@@ -337,6 +364,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 mx8(w, b.down, w.ffh, rows, w.upd, false);
             }
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
+            pend_layer = (int64_t) b.b.layer;
             continue;
         }
         if (b.moe.layer >= 0) {
@@ -360,6 +388,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
+        pend_layer = (int64_t) b.b.layer;
         if (b.moe.layer < 0) continue;
         step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
         shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
@@ -368,9 +397,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
         moe_finish(w, b.moe, rows, true, w.routed, warm);
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
+        pend_layer = (int64_t) b.b.layer + 1;
     }
     if (only_block >= 0) {
-        step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch
+        commit();   // commit the pending residual before another chunk reuses the scratch
         return;
     }
     step({m_.readout(), m_.output_norm(), w.hn, nullptr}, {}, 1);

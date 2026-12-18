@@ -47,12 +47,12 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             }
         }
         prompt_->start(stream_);
-        if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false);
+        if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, pos0);
         for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi)
             for (int s = 0; s < S; ++s) {
                 prompt_->use(s);
                 prompt_->hold(s + 1 < S);
-                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi);
+                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, at(s));
             }
         prompt_->hold(false);
         for (int s = 0; s < S; ++s) {
