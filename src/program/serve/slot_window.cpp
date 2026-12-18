@@ -329,6 +329,11 @@ void Runtime::slot_window_emit(int b, SlotWin& w) {
     }
     gap_emit_ms += emit_ms_w;
     if (auto& timing = bs[(size_t) b].decode_timing) timing->emit_ms += emit_ms_w;
+    if (auto& first = bs[(size_t) b].first_token_timing; first && !first->emitted && !w.line.empty()) {
+        // the time before this window's round is the wait for a batch round
+        if (w.round0 >= first->last) first->mark(FirstTokenTiming::Other, w.round0);
+        first->first_token(Clock::now());
+    }
 }
 
 // The tokens go out while the drafts run; then the drafts are read, and the slot ends or goes on.
@@ -338,6 +343,12 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     const int T = w.T, a = w.a;
     const char* fin = w.fin;
     if (w.reading) {   // the prompt read: its turn checkpoint, as the solo request takes it
+        auto& first = sl.first_token_timing;
+        if (first && !first->emitted) {
+            if (w.round0 >= first->last) first->mark(FirstTokenTiming::Other, w.round0);
+            first->mark(FirstTokenTiming::Windows, Clock::now());
+            ++first->windows;
+        }
         if (sl.p == sl.pend_check) {
             if (!slot_turn_checkpoint(b)) {
                 std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
@@ -345,6 +356,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             }
             // The reply header can advance the same state on a different stream. Let the snapshot land first.
             if (!sl.pend.empty()) ckd_finish();
+            if (first && !first->emitted) first->mark(FirstTokenTiming::Checkpoint, Clock::now());
         }
         sl.gap_armed = false;   // the first window after a read is not judged
         return true;
@@ -481,6 +493,8 @@ void Runtime::end_slot(int b, const char* fin) {
                           (double) (adapt.out_bytes - timing.adapt0.out_bytes) / 1048576.0);
     }
     if (!sl.sum_prompt.empty()) {   // the request's summary, as a solo request prints it
+        if (sl.first_token_timing && sl.first_token_timing->emitted)
+            basalt::log::info("basalt serve", "%s", sl.first_token_timing->line().c_str());
         const double all_ms = sl.sum_ms + ms;
         std::string prompt_clause = sl.sum_prompt;
         if (sl.pend_ms > 0) {   // the prompt was read in this slot's windows: its read time joins the prompt clause
@@ -520,6 +534,7 @@ void Runtime::end_slot(int b, const char* fin) {
     sl.guard.reset();
     sl.grammar_resamples = 0;
     sl.decode_timing.reset();
+    sl.first_token_timing.reset();
 }
 
 void Runtime::drop_slot(int b) {
