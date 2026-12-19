@@ -3,7 +3,9 @@
 #include "models/museglimmer/session_internal.hpp"
 
 #include "basalt/core/device_take.hpp"
+#include "basalt/kernels/cvec.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/row_norm.hpp"
 
 namespace basalt::models::museglimmer {
 
@@ -37,11 +39,16 @@ int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int3
 
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions,
                       bool tree) {
+    tap_pos0_ = pos0;
     const int64_t keys = stage(tokens, rows, pos0, positions);
     if (tree)
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
     const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
+    if (bk::cvec_tap_active()) {   // a tap run launches direct: a captured graph would skip the tap
+        body(rows, head, keys, logits_, tree);
+        return check(err);
+    }
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second) {   // a shape's first window runs direct
@@ -180,12 +187,21 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         product(x, w.down, x.mlp, E, rows, x.act_h, st);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
-        if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
-            fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+        const bool steer_l = bk::cvec().covers(l);
+        if (steer_l || bk::cvec_tap_active()) {   // steer the residual before the next layer's norm reads it
+            ffn_end(fe, rows, E, st);
+            if (steer_l) bk::cvec_apply_f32(x.x, l, rows, E, 1, st);
+            if (bk::cvec_tap_active()) bk::cvec_tap_record_f32(x.x, l, tap_pos0_, rows, E, 1, st);
+            if (l + 1 < g_.n_layers) wg::norm_pack(x.x, m_.layer(l + 1).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, st);
+            else bk::rms_norm_rows(x.x, m_.output_norm(), rows, E, g_.rms_eps, x.xn, st);
         } else {
-            fe.next_w = m_.output_norm(), fe.xn = x.xn;
+            if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
+                fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+            } else {
+                fe.next_w = m_.output_norm(), fe.xn = x.xn;
+            }
+            ffn_end(fe, rows, E, st);
         }
-        ffn_end(fe, rows, E, st);
         for (int j = 0; j < kTaps; ++j) {
             if (kTapLayers[j] != l) continue;
             if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);

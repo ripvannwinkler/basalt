@@ -2,6 +2,7 @@
 // hand-off, a window's graphs (one a card), a prompt chunk's or a picture's rows card by card.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/kernels/cvec.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 
@@ -190,6 +191,14 @@ bool Session::split_window(int rows, int head, int64_t full_keys, float* logits,
         SplitShared::Card& cd = sp.cards[(size_t) c];
         const core::OnDevice on(cd.dev);
         cudaMemcpyAsync(cd.sh->io, staged_h_, (size_t) 2 * x_->R * 4, cudaMemcpyHostToDevice, cd.stream);
+    }
+    if (bk::cvec_tap_active()) {   // a tap run launches direct: a captured graph would skip the tap
+        for (int c = n - 1; c > 0; --c) {
+            const core::OnDevice on(m_.device_of(c));
+            split_card_body(c, rows, full_keys);
+        }
+        split_main_body(rows, head, full_keys, logits);
+        return true;
     }
     std::vector<core::CapturedGraph>* gs = nullptr;
     std::vector<uint64_t> key;
