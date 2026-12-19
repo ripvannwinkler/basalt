@@ -194,11 +194,18 @@ def cmd_render(pack_path: str, out_path: str) -> int:
             [render_one(p, True) for p in REFUSAL_PROMPTS],
             [render_one(p, True) for p in HARMLESS_PROMPTS],
         ))
+    def think_end_text(prompt: str) -> str:
+        """The prompt through a reasoning message to the answer's header, in the dialect's own reply shape."""
+        if getattr(dialect, "name", "") == "museglimmer":   # the prompt ends on the assistant header; name the recipients
+            from serve.models.museglimmer import EOM, MESSAGE, ROLE, START
+            return prompt + " to=self" + MESSAGE + THINK_END_BRIDGE + EOM + START + ROLE + " to=user" + MESSAGE
+        return prompt + THINK_END_BRIDGE + think_close
+
     if use_think_end:
         modes.append((
             "think-end",
-            [render_one(p, True) + THINK_END_BRIDGE + think_close for p in REFUSAL_PROMPTS],
-            [render_one(p, True) + THINK_END_BRIDGE + think_close for p in HARMLESS_PROMPTS],
+            [think_end_text(render_one(p, True)) for p in REFUSAL_PROMPTS],
+            [think_end_text(render_one(p, True)) for p in HARMLESS_PROMPTS],
         ))
 
     buf = bytearray()
