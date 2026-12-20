@@ -264,6 +264,13 @@ class Parse(unittest.TestCase):
         r, c, done, _ = parse(f"hmm{calls(call('f', a='1'))}", True)
         self.assertEqual((r, c, [(x.name, x.arguments) for x in done]), ("hmm", "", [("f", {"a": 1})]))
 
+    def test_a_stray_close_tag_before_the_calls_is_dropped(self):
+        text = f"why{T.think_end}Checking.{T.think_end}{calls(call('ping'))}"
+        want = ("why", "Checking.", [("ping", {})])
+        for cuts in (None, list(range(1, len(text)))):
+            r, c, done, _ = parse(text, True, cuts)
+            self.assertEqual((r, c, [(x.name, x.arguments) for x in done]), want, cuts)
+
     def test_parallel_calls_keep_their_order_and_ids(self):
         r, c, done, streamed = parse(calls(call("get_weather", city="A"), call("get_weather", city="B")), False,
                                      tools=[WEATHER])

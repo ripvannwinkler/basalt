@@ -66,7 +66,7 @@ class Hy4Parser:
         self._raw_parts: list[str] = []
         self.block_called = False
         self._reasoning_hold = (tags.think_end, tags.calls)
-        self._content_hold = (tags.calls,)
+        self._content_hold = (tags.calls, tags.think_end)
         self._value_hold = (tags.value_end,)
 
     @property
@@ -119,7 +119,12 @@ class Hy4Parser:
             out.append(Event("content", buf))
             self.buf = ""
             return False
-        calls = buf.find(self.t.calls)
+        calls, end = buf.find(self.t.calls), buf.find(self.t.think_end)
+        if end >= 0 and (calls < 0 or end < calls):
+            if end:
+                out.append(Event("content", buf[:end]))
+            self.buf = buf[end + len(self.t.think_end):]    # a stray close before the calls: drop it
+            return True
         if calls >= 0:
             if calls:
                 out.append(Event("content", buf[:calls]))
