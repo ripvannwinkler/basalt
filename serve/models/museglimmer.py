@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
 
 from serve import frontend
 from serve.frontend import Event, ToolCall
@@ -200,10 +199,13 @@ def video_text(times: list[float], rows: int) -> str:
 
 
 class _Renderer:
-    """The pack's template, with the template's own `bos_token`, transformers' `strftime_now` (the template writes the day's
-    date with it unless the render names `current_date`), each tool result named after its call (the server
+    """The pack's template, with the template's own `bos_token`, each tool result named after its call (the server
     orders a turn's results by their calls and drops the ids, so the n-th result of a run answers the turn's n-th call),
-    and each call's arguments as an object (the template has no JSON parser)."""
+    and each call's arguments as an object (the template has no JSON parser).
+
+    `strftime_now` is deliberately not provided: the template's `current_date` then defaults to none and its
+    `Current date:` line is left out, so the prompt's prefix does not change when the day rolls over and the
+    conversation cache keeps reusing it. A render that names `current_date` still writes the line."""
 
     def __init__(self, source: str):
         self.inner = frontend.ChatTemplate(source)
@@ -234,7 +236,6 @@ class _Renderer:
             else:
                 calls, n = [], 0
             out.append(m)
-        kwargs.setdefault("strftime_now", lambda fmt: datetime.now().strftime(fmt))
         return self.inner.render(out, tools=tools, add_generation_prompt=add_generation_prompt, bos_token=BOS, **kwargs)
 
 

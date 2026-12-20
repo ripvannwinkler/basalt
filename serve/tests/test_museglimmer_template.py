@@ -1,8 +1,7 @@
-"""Muse Glimmer's render against transformers' apply_chat_template: the date line, fixed or the day's."""
+"""Muse Glimmer's render against transformers' apply_chat_template: the date line, named or left out."""
 from __future__ import annotations
 
 import unittest
-from datetime import datetime
 from pathlib import Path
 
 from serve.models.museglimmer import MuseGlimmer
@@ -19,8 +18,8 @@ class DateLine(unittest.TestCase):
     def test_a_named_date_renders_as_transformers_does(self):
         self.assertEqual(self.render(current_date="2026-01-02"), HF)
 
-    def test_without_one_the_day_is_written(self):
-        self.assertEqual(self.render(), HF.replace("2026-01-02", datetime.now().strftime("%Y-%m-%d")))
+    def test_without_one_the_line_is_left_out(self):
+        self.assertEqual(self.render(), HF.replace("\n\nCurrent date: 2026-01-02.", ""))
 
 
 if __name__ == "__main__":
