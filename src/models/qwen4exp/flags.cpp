@@ -81,6 +81,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::drafter: o.drafter = text; break;
     case Flag::dmtp_weights: o.dmtp_weights = text; break;
     case Flag::draft_vocab: o.draft_vocab = text; break;
+    case Flag::diag_tensor_link: o.tensor_link = text; break;
     case Flag::mtp_max_t: o.mtp_max_t = (int) value.number; break;
     case Flag::adapt_swaps: o.adapt_swaps = (int) value.number; o.adapt_swaps_given = true; break;
     case Flag::peer_exclusive: o.peer_exclusive = true; o.peer_exclusive_given = true; break;
