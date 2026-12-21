@@ -203,13 +203,12 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             std::memcpy(o + i, &u, 4);
         }
     }
-    // the encoder's buffers: what the card has free above the tier's floor, else shrink extra copies beside homes, else
-    // lend only as many 128 MiB segments as needed (partial_lend), falling back to lend_all only when partial_lend is off;
-    // images_done() maps them again (idea from #3055 by fortun8te)
+    // the encoder's buffers: what the card has free above the tier's floor, else slots the tier lends (copies) or
+    // grown ext slots it shrinks (homes) for the request's pictures and restores on images_done() (idea from #3055 by fortun8te)
     std::string err;
     core::ExpertTier* tier = m_.tier();
     const uint64_t room = enc.region_bytes();
-    if (!vis_lent_ && tier) {
+    if (!vis_borrowed_ && tier) {
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
         if (free_b < tier->free_floor() + room) {
@@ -217,18 +216,25 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
                 cudaStreamSynchronize(stream_) != cudaSuccess)
                 return {model::Status::Error, "mistral5: " + (err.empty() ? std::string("the session stream failed") : err)};
             tier->settle();
-            tier->shrink();
-            vis_shrunk_ = true;
-            if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
-            if (free_b < tier->free_floor() + room) {
-                if (!tier->partial_lend() || !tier->lend(room)) {
-                    if (tier->slots() > 0) tier->lend_all();
-                    else
-                        return {model::Status::Error, "mistral5: no room on the card for the image encoder (" +
-                                                          std::to_string(room >> 20) + " MiB)"};
-                }
-                vis_lent_ = true;
+            if (tier->partial_lend()) {
+                if (!tier->lend(room))
+                    return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
+                                                      " MiB)"};
+            } else if (tier->main_card_homes() > 0) {
+                tier->shrink();
+            } else {
+                tier->lend_all();
             }
+            tier->settle();
+            const auto status = core::gpu_mem_info(&free_b, &total_b);
+            if (status != cudaSuccess || free_b < tier->free_floor() + room) {
+                if (status != cudaSuccess) (void) cudaGetLastError();
+                if (!prompt_->restore_tier(stream_, err)) return {model::Status::Error, "mistral5: " + err};
+                if (status != cudaSuccess) return {model::Status::Error, "mistral5: cannot query free memory for the image encoder"};
+                return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
+                                                  " MiB, " + std::to_string(free_b >> 20) + " MiB free)"};
+            }
+            vis_borrowed_ = true;
         }
     }
     if (!enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err)) {
@@ -240,18 +246,11 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
 }
 
 void Session::images_done() {
-    if (!vis_lent_ && !vis_shrunk_) return;
-    const bool lent = vis_lent_;
-    vis_lent_ = false;
-    vis_shrunk_ = false;
-    core::ExpertTier* tier = m_.tier();
-    if (!tier) return;
+    if (!vis_borrowed_) return;
+    vis_borrowed_ = false;
     std::string rerr;
-    if (lent && !tier->reclaim(rerr, true))
-        basalt::log::warn("basalt mistral5", "VRAM expert tier stays reduced after image encode: %s", rerr.c_str());
-    tier->grow();
-    if (!m_.experts()->prompt_begin(stream_, rerr) || cudaStreamSynchronize(stream_) != cudaSuccess)
-        basalt::log::warn("basalt mistral5", "restoring expert map after image encode: %s", rerr.c_str());
+    if (!prompt_->restore_tier(stream_, rerr))
+        basalt::log::warn("basalt mistral5", "restoring expert tier after image encode: %s", rerr.c_str());
 }
 
 // The picture's rows read as a prompt's tokens are: chunks, a short block in windows.
