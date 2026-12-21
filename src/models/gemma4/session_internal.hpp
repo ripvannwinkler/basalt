@@ -134,6 +134,7 @@ public:
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;
     void images_done() override { m_.encoder().release(); }
+    void release_vision_cache() override { m_.encoder().release_cache(); }
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                      const model::PrefillCallbacks&) override;
     // session_decode.cpp

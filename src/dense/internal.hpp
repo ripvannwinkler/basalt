@@ -234,6 +234,8 @@ public:
     bool vision_attach(int tokens, std::string& err);
     /// Its memory goes back.
     void vision_detach();
+    /// Drops cached host vision weights when --vision-io disk.
+    void vision_release_cache();
 };
 
 /// The decode windows' forms of the weights, which make_model makes (model_planes.cpp): the block drafter's matrices, and a

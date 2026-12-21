@@ -420,6 +420,10 @@ void Engine::vis_detach() {
     res_upload();
 }
 
+void Engine::vis_release_cache() {
+    if (o.vision_io == "disk" && vis_attached_tokens == 0) vis_enc.release_staged();
+}
+
 bool Engine::vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e) {
     if (!vis_attach(std::max<int64_t>((int64_t) (sz.w / 16) * (sz.h / 16) / 4, 1), e)) return false;
     const basalt::core::OnDevice on_vis(tp.active ? tp.dev : 0);
@@ -460,6 +464,8 @@ void Session::images_done() {
     e_.vis_detach();
     e_.vis_kv_holds.clear();
 }
+
+void Session::release_vision_cache() { e_.vis_release_cache(); }
 
 Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid,
                                    const basalt::model::PrefillCallbacks&) {

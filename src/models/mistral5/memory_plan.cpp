@@ -153,7 +153,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (req.vision) {
         if (!g.vision) {
             p.why = "mistral5: --vision: the pack has no image encoder";
-        } else {
+        } else if (req.vision_io != "disk") {
             p.host.pinned += ImageEncoder::staged_bytes(g);
         }
     }

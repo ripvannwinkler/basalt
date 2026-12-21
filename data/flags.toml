@@ -158,6 +158,12 @@ no-capture.flag = {models = ["qwen4exp"]}
 no-capture.help = "run the layers directly instead of replaying graphs"
 no-capture.doc = {binary = "CLI", text = "Run layers directly, not as graphs. Needs `--no-pool`."}
 vision.help = "--serve takes images and videos, encoded in this process (it reads the model\nfile's vision/mmproj in place): ENC and ENCV requests borrow expert-cache slots\nfor the encoder and give them back refilled"
+vision-io.flag = {value = "MODE", type = "choice", choices = ["disk", "ram"], default = "disk", error = "--vision-io: disk or ram"}
+vision-io.help = "where the in-engine image encoder keeps its weights at rest: disk (default: 0 MiB\nRAM at rest, loaded/streamed on demand) or ram (pinned in host RAM at startup)"
+vision-io.doc = {type = "`disk` or `ram`", default = "`disk`", text = "With `--vision dynamic`: `disk` keeps 0 MiB of vision weights in host RAM at rest and loads or streams them on demand; `ram` pins the whole vision encoder in host RAM at startup."}
+vision-cache-seconds.flag = {value = "S", type = "int", min = 0, default = 60}
+vision-cache-seconds.help = "--serve: with --vision-io disk, keep loaded host vision weights cached for S seconds\nafter an image for back-to-back pictures (default {default}, 0 = free immediately;\nVRAM is always returned immediately)"
+vision-cache-seconds.doc = {type = "seconds", default = "60", text = "With `--vision-io disk`: seconds to keep loaded host vision weights cached in RAM after an image request before freeing back to 0 MiB (`0` frees immediately; VRAM is always returned immediately)."}
 vision-external.help = "--serve takes images whose embeddings come from basalt-vision --model FILE\n(GENI requests)"
 vision-external.doc = {binary = "serve", default = "off", text = "The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it)."}
 no-prompt-skip.flag = {models = ["deepseek41"]}

@@ -493,9 +493,11 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     }
     // [vision] the image encoder staged before the context and the tier are sized: it holds no VRAM afterwards
     if (req.vision) {
-        if (!vis_.stage(pack_.vision, g.n_embd, err)) return {model::Status::Error, "hy4flash: vision: " + err};
-        basalt::log::info("basalt hy4flash", "image encoder staged: %.0f MiB of weights in pinned memory, an image borrows the "
-                          "expert tier's slots while it is read", (double) vis_.weights_bytes() / 1048576.0);
+        const bool vis_disk = req.vision_io == "disk";
+        if (!vis_.stage(pack_.vision, g.n_embd, err, vis_disk)) return {model::Status::Error, "hy4flash: vision: " + err};
+        basalt::log::info("basalt hy4flash", "image encoder: %.0f MiB %s, an image borrows the "
+                          "expert tier's slots while it is read", (double) vis_.weights_bytes() / 1048576.0,
+                          vis_disk ? "on disk on demand (0 MiB RAM at rest)" : "staged in pinned memory");
     }
     // the Engram table before the context and the tier are sized: under --ple-io ram its RAM is taken and held here,
     // and its bytes are a part of the start's one pass

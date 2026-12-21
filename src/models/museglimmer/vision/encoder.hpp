@@ -29,8 +29,12 @@ public:
     ImageEncoder(const ImageEncoder&) = delete;
     ImageEncoder& operator=(const ImageEncoder&) = delete;
 
-    /// Reads the pack's v.* tensors (from `fd`) into page-locked RAM.
-    bool stage(const Geometry& g, int fd, const TensorFind& find, std::string& err);
+    /// Stages the pack's v.* tensors (from `fd`). With `disk_io`, records offsets only (0 MiB host RAM at rest)
+    /// and streams layers on demand; `allow_cache` caches weights in pageable RAM when headroom permits.
+    bool stage(const Geometry& g, int fd, const TensorFind& find, std::string& err, bool disk_io = false,
+               bool allow_cache = false);
+    /// Drops any host-cached vision weights (from disk_io) back to 0 MiB at rest.
+    void release_cache();
     bool staged() const { return impl_ != nullptr; }
     const Geometry& geometry() const;
     void set_lender(basalt::vision::RegionLender lender);

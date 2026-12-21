@@ -4,6 +4,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/log.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -202,39 +203,61 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             std::memcpy(o + i, &u, 4);
         }
     }
-    // the encoder's buffers: what the card has free above the tier's floor, else slots the tier lends for the encode
-    // and maps again after it (idea from #3055 by fortun8te)
+    // the encoder's buffers: what the card has free above the tier's floor, else shrink extra copies beside homes, else
+    // lend only as many 128 MiB segments as needed (partial_lend), falling back to lend_all only when partial_lend is off;
+    // images_done() maps them again (idea from #3055 by fortun8te)
     std::string err;
     core::ExpertTier* tier = m_.tier();
     const uint64_t room = enc.region_bytes();
-    size_t free_b = 0, total_b = 0;
-    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
-    const bool lend = tier && free_b < tier->free_floor() + room;
-    if (lend) {
-        if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.experts()->prompt_begin(stream_, err) ||
-            cudaStreamSynchronize(stream_) != cudaSuccess)
-            return {model::Status::Error, "mistral5: " + (err.empty() ? std::string("the session stream failed") : err)};
-        tier->settle();
-        if (!tier->lend(room))
-            return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
-                                              " MiB)"};
+    if (!vis_lent_ && tier) {
+        size_t free_b = 0, total_b = 0;
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
+        if (free_b < tier->free_floor() + room) {
+            if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.experts()->prompt_begin(stream_, err) ||
+                cudaStreamSynchronize(stream_) != cudaSuccess)
+                return {model::Status::Error, "mistral5: " + (err.empty() ? std::string("the session stream failed") : err)};
+            tier->settle();
+            tier->shrink();
+            vis_shrunk_ = true;
+            if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
+            if (free_b < tier->free_floor() + room) {
+                if (!tier->partial_lend() || !tier->lend(room)) {
+                    if (tier->slots() > 0) tier->lend_all();
+                    else
+                        return {model::Status::Error, "mistral5: no room on the card for the image encoder (" +
+                                                          std::to_string(room >> 20) + " MiB)"};
+                }
+                vis_lent_ = true;
+            }
+        }
     }
-    const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err);
-    if (lend) {
-        std::string rerr;
-        if (!tier->reclaim(rerr, true)) return {model::Status::Error, "mistral5: " + rerr};
-        tier->grow();
-        if (!m_.experts()->prompt_begin(stream_, rerr) || cudaStreamSynchronize(stream_) != cudaSuccess)
-            return {model::Status::Error, "mistral5: " + rerr};
+    if (!enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err)) {
+        images_done();
+        return {model::Status::Error, "mistral5: " + err};
     }
-    if (!encoded) return {model::Status::Error, "mistral5: " + err};
     grid = {};
     return {};
+}
+
+void Session::images_done() {
+    if (!vis_lent_ && !vis_shrunk_) return;
+    const bool lent = vis_lent_;
+    vis_lent_ = false;
+    vis_shrunk_ = false;
+    core::ExpertTier* tier = m_.tier();
+    if (!tier) return;
+    std::string rerr;
+    if (lent && !tier->reclaim(rerr, true))
+        basalt::log::warn("basalt mistral5", "VRAM expert tier stays reduced after image encode: %s", rerr.c_str());
+    tier->grow();
+    if (!m_.experts()->prompt_begin(stream_, rerr) || cudaStreamSynchronize(stream_) != cudaSuccess)
+        basalt::log::warn("basalt mistral5", "restoring expert map after image encode: %s", rerr.c_str());
 }
 
 // The picture's rows read as a prompt's tokens are: chunks, a short block in windows.
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks&) {
+    images_done();   // defensive: ensure any lent expert slots are back before prefill runs
     if (stale_ && pos > 0) return stale();
     if (n_rows < 1) return {model::Status::Error, "mistral5: a picture of no rows"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};

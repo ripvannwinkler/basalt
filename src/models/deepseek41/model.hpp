@@ -180,6 +180,10 @@ public:
     /// Opens the image projector: the diagnostic standalone file when set, else the pack's vision section.
     /// False with `err` set when neither exists.
     bool open_mmproj(vision::Mmproj& mp, std::string& err) const;
+    /// Returns a host-cached Mmproj when enabled and headroom permits, else opens into `scratch`.
+    bool acquire_mmproj(const vision::Mmproj*& out, vision::Mmproj& scratch, std::string& err) const;
+    /// Drops any host-cached Mmproj when --vision-io disk (0 MiB host RAM at rest).
+    void release_vision_cache() const;
     /// The dry run of a start (memory_plan.hpp).
     static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
     /// The device bytes a card's sessions take before its expert tier opens: the tier's expert staging.
@@ -249,6 +253,7 @@ private:
     mutable model::BatchShared batch_;
     mutable std::array<core::SharedKvPool, 2> kv_pool_;
     mutable VisionBlas vision_blas_;
+    mutable std::unique_ptr<vision::Mmproj> cached_mmproj_;
     int64_t ctx_ = 0;
     uint64_t context_room_ = 0;
     static int64_t ctxp_default();

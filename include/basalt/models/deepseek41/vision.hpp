@@ -68,6 +68,8 @@ public:
     /// Sizes the work buffers for `plan` (they only grow); false with `err` when the card has no room for them, and the
     /// caller makes room. No CUDA error is left behind.
     bool reserve(const VisionPlan& plan, std::string& err);
+    /// Device bytes needed for the work buffers of `plan`.
+    size_t work_bytes(const VisionPlan& plan) const;
     /// `out` = [plan.n_tokens()][width] floats, the embedding block; reserves for `plan` first.
     bool encode(const std::vector<float>& rows, const VisionPlan& plan, std::vector<float>& out, std::string& err);
     int width() const;

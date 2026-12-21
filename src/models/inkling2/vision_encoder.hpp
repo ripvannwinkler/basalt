@@ -27,7 +27,7 @@ public:
 
     /// Stages the projector, makes the stream and product handle, and encodes one picture of the largest size in a temporary
     /// region (the product library loads its kernels on first use): call before the caches are sized.
-    bool stage(const core::FileRange& section, int n_embd, std::string& err);
+    bool stage(const core::FileRange& section, int n_embd, std::string& err, bool disk_io = false);
     bool staged() const { return enc_ != nullptr; }
     /// The model's lender, set once after `stage` (the warm-up's region takes free memory, before the caches are sized).
     void set_lender(vision::RegionLender lender) { region_.set_lender(std::move(lender)); }
@@ -41,6 +41,8 @@ public:
                 std::string& err);
     /// The region goes back to the driver and its room to the lender.
     void release() { region_.release(); }
+    /// Drops cached host weights when --vision-io disk (0 MiB host RAM at rest).
+    void release_cache();
 
 private:
     bool run(const vision::Image& src, const std::vector<uint8_t>& alpha, const ImagePlan& plan, std::vector<float>& rows,
@@ -48,6 +50,7 @@ private:
 
     std::unique_ptr<vision::CudaEncoder> enc_;
     vision::EncoderRegion region_;   ///< after enc_: dropped before it
+    bool disk_io_ = false;
 };
 
 }  // namespace basalt::models::inkling2

@@ -11,7 +11,7 @@ ImageEncoder::~ImageEncoder() = default;
 size_t ImageEncoder::weights_bytes() const { return enc_ ? enc_->weights_bytes() : 0; }
 size_t ImageEncoder::region_bytes() const { return enc_ ? enc_->arena_bytes(max_cells_) : 0; }
 
-bool ImageEncoder::stage(const core::FileRange& section, int n_embd, int max_cells, std::string& err) {
+bool ImageEncoder::stage(const core::FileRange& section, int n_embd, int max_cells, std::string& err, bool disk_io) {
     if (section.empty() || section.bytes == 0) { err = "--vision needs the pack's vision/mmproj section"; return false; }
     if (max_cells < 1) { err = "the pack names no soft-token budget for a picture"; return false; }
     vision::Mmproj mp;
@@ -21,6 +21,7 @@ bool ImageEncoder::stage(const core::FileRange& section, int n_embd, int max_cel
     patch_ = mp.hp().patch;
     k_ = mp.hp().merge;
     max_cells_ = max_cells;
+    disk_io_ = disk_io;
     mp.release();
     enc_ = std::move(e);
     // the warm-up: a gray picture of the largest square size in a region of its own, freed before the caches are sized
@@ -31,8 +32,17 @@ bool ImageEncoder::stage(const core::FileRange& section, int n_embd, int max_cel
     std::vector<float> rows;
     const bool ok = plan_image(gray.w, gray.h, patch_, k_, max_cells_, plan, err) && run(gray, {}, plan, rows, err);
     region_.drop();
-    if (!ok) enc_.reset();
+    if (!ok) {
+        enc_.reset();
+    } else if (disk_io_) {
+        enc_->set_source(section, kProjector, true);
+        enc_->release_staged();
+    }
     return ok;
+}
+
+void ImageEncoder::release_cache() {
+    if (disk_io_ && enc_) enc_->release_staged();
 }
 
 bool ImageEncoder::run(const vision::Image& src, const std::vector<uint8_t>& alpha, const ImagePlan& plan,

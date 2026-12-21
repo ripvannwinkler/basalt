@@ -247,7 +247,10 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         basalt::log::info("basalt generate", "image %s -> %d rows in %.0f ms", images[i].c_str(), blocks[i].n_rows,
                      std::chrono::duration<double, std::milli>(Clock::now() - te).count());
     }
-    if (!images.empty()) sess->images_done();
+    if (!images.empty()) {
+        sess->images_done();
+        sess->release_vision_cache();
+    }
     int32_t next = -1;
     int64_t pos = 0;
     AdapterTimes tm;
@@ -447,6 +450,8 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.diag_tier_frozen = o.diag_tier_frozen;
     lreq.kv = o.kv;
     lreq.ple_io = o.ple_io;
+    lreq.vision_io = o.vision_io;
+    lreq.vision_cache_seconds = o.vision_cache_seconds;
     lreq.rope = o.rope;
     lreq.route = o.route;
     lreq.kv_resident = o.kv_resident;

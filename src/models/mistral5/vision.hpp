@@ -45,8 +45,11 @@ public:
     ImageEncoder(const ImageEncoder&) = delete;
     ImageEncoder& operator=(const ImageEncoder&) = delete;
 
-    /// Stages the pack's v.* tensors (read from `fd`).
-    bool stage(const Pack& pack, int fd, std::string& err);
+    /// Stages the pack's v.* tensors (read from `fd`). With `disk_io`, records offsets only (0 MiB host RAM at rest)
+    /// and streams layers on demand; `allow_cache` allows caching the weights in pageable RAM when headroom permits.
+    bool stage(const Pack& pack, int fd, std::string& err, bool disk_io = false, bool allow_cache = false);
+    /// Drops any host-cached vision weights (from disk_io + allow_cache) back to 0 MiB at rest.
+    void release_cache();
     bool staged() const { return impl_ != nullptr; }
     uint64_t weights_bytes() const;
     /// The page-locked bytes `stage` takes for this geometry.

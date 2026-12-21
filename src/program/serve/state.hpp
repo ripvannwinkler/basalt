@@ -230,6 +230,8 @@ public:
     virtual double next_park_due() const { return -1.0; }
     /// Idle conversations without a turn for --conversation-idle-seconds leave VRAM. True when one left.
     virtual bool expire_idle_conversations() { return false; }
+    /// Releases host-cached vision weights once idle past --vision-cache-seconds (or immediately when `force`).
+    bool expire_vision_cache(bool force = false);
     virtual void kv_ceiling_note() {}   // a model with an elastic KV sends its ceiling again when it moves
     // ---- the console's figures (console_stats.hpp), once the server sends STATS
     ConsoleStats stats{};
@@ -487,6 +489,8 @@ public:
     uint64_t ready_file_cache{};
     uint64_t ready_rss{};
     uint64_t shed_drop{};
+    Clock::time_point vision_last_used{};
+    bool vision_cache_warm = false;
     std::string line{};
     // ---- the slots: the slots of the batch windows
     struct BSlot {

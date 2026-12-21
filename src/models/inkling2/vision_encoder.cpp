@@ -18,13 +18,14 @@ ImageEncoder::~ImageEncoder() = default;
 size_t ImageEncoder::weights_bytes() const { return enc_ ? enc_->weights_bytes() : 0; }
 size_t ImageEncoder::region_bytes() const { return enc_ ? enc_->arena_bytes(kMaxCells) : 0; }
 
-bool ImageEncoder::stage(const core::FileRange& section, int n_embd, std::string& err) {
+bool ImageEncoder::stage(const core::FileRange& section, int n_embd, std::string& err, bool disk_io) {
     if (section.empty() || section.bytes == 0) { err = "--vision needs the pack's vision/mmproj section"; return false; }
     vision::Mmproj mp;
     auto e = std::make_unique<vision::CudaEncoder>();
-    if (!mp.open(section, err, kProjector) || !e->stage(mp, true, err) || !e->create(err)) return false;
+    if (!mp.open(section, err, kProjector) || !e->stage(mp, !disk_io, err) || !e->create(err)) return false;
     if (mp.hp().proj != n_embd) { err = "the vision projector's width differs from the model's"; return false; }
     mp.release();
+    disk_io_ = disk_io;
     enc_ = std::move(e);
     // the warm-up: a gray picture of a typical size in a region of its own, freed before the caches are sized
     vision::Image gray;
@@ -34,8 +35,17 @@ bool ImageEncoder::stage(const core::FileRange& section, int n_embd, std::string
     std::vector<float> rows;
     const bool ok = plan_image(gray.w, gray.h, plan, err) && run(gray, {}, plan, rows, err);
     region_.drop();
-    if (!ok) enc_.reset();
+    if (!ok) {
+        enc_.reset();
+    } else if (disk_io_) {
+        enc_->set_source(section, kProjector, false);
+        enc_->release_staged();
+    }
     return ok;
+}
+
+void ImageEncoder::release_cache() {
+    if (disk_io_ && enc_) enc_->release_staged();
 }
 
 bool ImageEncoder::run(const vision::Image& src, const std::vector<uint8_t>& alpha, const ImagePlan& plan,

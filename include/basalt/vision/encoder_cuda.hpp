@@ -32,7 +32,14 @@ public:
     /// pageable host memory.
     bool stage(const Mmproj& mp, bool pinned, std::string& err);
     bool create(std::string& err);
+    /// Remembers where `mp` lives on disk so `release_staged()` can drop the host weight image to 0 MiB at rest
+    /// and a later `attach()` reloads it on demand.
+    void set_source(core::FileRange range, std::string projector, bool pinned);
+    /// Drops the staged host weight image (0 MiB host RAM at rest); geometry, stream, and cuBLAS handle stay ready.
+    void release_staged();
     size_t weights_bytes() const;
+    /// Host bytes currently held by the staged weight image (0 when released to disk).
+    size_t host_bytes() const;
     /// Whether the staged weight image is page-locked (false when the driver refused pinning and the image is pageable).
     bool weights_pinned() const;
     /// Test hook: makes the next `stage` with `pinned` see the driver refuse page-locked memory.

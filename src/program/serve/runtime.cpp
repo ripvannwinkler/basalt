@@ -283,6 +283,7 @@ void Runtime::start_guard() {
 
 void Runtime::clear_conversation_cache() {
     finish_park_prefault(false);   // no job fills a block of the pool while it is emptied
+    expire_vision_cache(true);
     size_t parked = 0, ram_bytes = 0;
     if (conversations) {
         parked = conversations->size();
@@ -302,12 +303,29 @@ void Runtime::clear_conversation_cache() {
     report_conversations();
 }
 
+bool Runtime::expire_vision_cache(bool force) {
+    if (!vision_cache_warm) return false;
+    if (!force && !idle_expired_at(vision_last_used, Clock::now(), o.vision_cache_seconds)) return false;
+    slot_session(0).release_vision_cache();
+    vision_cache_warm = false;
+    vision_last_used = {};
+    basalt::platform::release_free_heap();
+    basalt::log::info("basalt serve", "image encoder: host weight cache %s (0 MiB at rest)",
+                      force ? "dropped" : "expired");
+    return true;
+}
+
 void Runtime::shed_if_low() {
     if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok) {
         park_shed_drop_.reset();
         return;
     }
     const uint64_t drop = basalt::platform::ram_guard_drops();
+    if (expire_vision_cache(true)) {
+        basalt::core::Admission room;
+        (void) capture_admit(0, untiered_park_floor(), &room);
+        if (room.available >= std::max(room.guard_floor, room.floor)) return;
+    }
     if (shed_park_pool()) park_shed_drop_ = drop;
     if (park_shed_drop_ == drop) {
         basalt::core::Admission room;

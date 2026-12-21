@@ -189,6 +189,8 @@ public:
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
+    void images_done() override;
+    void release_vision_cache() override { m_.encoder().release_cache(); }
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
                                      const model::PrefillCallbacks&) override;
 
@@ -316,6 +318,8 @@ private:
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;
+    bool vis_lent_ = false;
+    bool vis_shrunk_ = false;
 };
 
 }  // namespace basalt::models::mistral5

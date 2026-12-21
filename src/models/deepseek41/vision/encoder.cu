@@ -354,6 +354,10 @@ bool VisionEncoder::reserve(const VisionPlan& pl, std::string& err) {
     return false;
 }
 
+size_t VisionEncoder::work_bytes(const VisionPlan& pl) const {
+    return impl_->work_bytes(pl.n_patches(), pl.lw * pl.lh, pl.n_tokens());
+}
+
 static int blocks(size_t n) { return (int) ((n + 255) / 256); }
 
 bool VisionEncoder::encode(const std::vector<float>& rows, const VisionPlan& pl, std::vector<float>& out, std::string& err) {

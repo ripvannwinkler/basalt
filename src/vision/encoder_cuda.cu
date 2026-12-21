@@ -132,6 +132,9 @@ struct CudaEncoder::Impl {
     uint8_t* image = nullptr;
     bool image_pinned = false;
     bool fail_pinned_weights = false;   // test hook: the driver refuses page-locked memory
+    core::FileRange source_range{};
+    std::string source_projector;
+    bool source_pinned = false;
     size_t wbytes = 0;
     size_t o_wpatch = 0, o_wpatch2 = 0, o_bpatch = 0, o_pos = 0, o_postw = 0, o_postb = 0, o_bm0 = 0, o_bm2 = 0, o_wm0 = 0, o_wm2 = 0, o_newline = 0;
     size_t o_wpatch16 = 0, o_cls = 0;
@@ -564,8 +567,22 @@ struct CudaEncoder::Impl {
         return max_tokens > 0 && max_tokens <= INT_MAX / (K * K) ? dev_weights() + work((size_t) max_tokens * K * K).total() : 0;
     }
 
+    bool ensure_staged(std::string& e) {
+        if (image) return true;
+        if (source_range.empty() || source_range.size() == 0) {
+            e = "the encoder weights are not staged";
+            return false;
+        }
+        Mmproj mp;
+        const char* proj_name = source_projector.empty() ? "qwen3vl_merger" : source_projector.c_str();
+        if (!mp.open(source_range, e, proj_name)) return false;
+        const bool ok = stage(mp, source_pinned, e);
+        mp.release();
+        return ok;
+    }
+
     bool attach(void* base, size_t bytes, int max_tokens, std::string& e) {
-        if (!image) { e = "the encoder weights are not staged"; return false; }
+        if (!image && !ensure_staged(e)) return false;
         if (max_tokens <= 0 || max_tokens > INT_MAX / (K * K)) { e = "invalid max_tokens"; return false; }
         if (!create(e)) return false;
         const int new_nmax = max_tokens * K * K;
@@ -922,7 +939,17 @@ bool CudaEncoder::encode_padded(const Image& img, std::vector<float>& out, const
 
 bool CudaEncoder::stage(const Mmproj& mp, bool pinned, std::string& err) { return impl_->stage(mp, pinned, err); }
 bool CudaEncoder::create(std::string& err) { return impl_->create(err); }
+void CudaEncoder::set_source(core::FileRange range, std::string projector, bool pinned) {
+    impl_->source_range = std::move(range);
+    impl_->source_projector = std::move(projector);
+    impl_->source_pinned = pinned;
+}
+void CudaEncoder::release_staged() {
+    if (impl_->arena) impl_->detach();
+    impl_->release_image();
+}
 size_t CudaEncoder::weights_bytes() const { return impl_->wbytes; }
+size_t CudaEncoder::host_bytes() const { return impl_->image ? impl_->wbytes : 0; }
 bool CudaEncoder::weights_pinned() const { return impl_->image_pinned; }
 void CudaEncoder::set_fail_pinned_weights(bool fail) { impl_->fail_pinned_weights = fail; }
 size_t CudaEncoder::arena_bytes(int max_tokens) const { return impl_->arena_bytes(max_tokens); }

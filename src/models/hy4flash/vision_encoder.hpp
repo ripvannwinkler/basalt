@@ -28,7 +28,7 @@ public:
 
     /// Stages the projector, makes the stream and product handle and encodes one full-size picture in a temporary region
     /// (the product library loads its kernels on first use): call before the expert tier is sized.
-    bool stage(const core::FileRange& section, int n_embd, std::string& err);
+    bool stage(const core::FileRange& section, int n_embd, std::string& err, bool disk_io = false);
     bool staged() const { return enc_ != nullptr; }
     size_t weights_bytes() const;
     /// Whether `plan` needs a new device region (none open, or the open one is too small).
@@ -44,12 +44,15 @@ public:
                 model::ImageGrid& grid, std::string& err);
     /// The region goes back to the driver.
     void release();
+    /// Drops cached host weights when --vision-io disk (0 MiB host RAM at rest).
+    void release_cache();
 
 private:
     std::unique_ptr<vision::CudaEncoder> enc_;
     void* region_ = nullptr;
     int tokens_ = 0;   ///< merged tokens the open region is sized for
     int device_ = -1;
+    bool disk_io_ = false;
 };
 
 }  // namespace basalt::models::hy4flash

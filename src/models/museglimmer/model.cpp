@@ -402,11 +402,14 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             type = t->type, off = t->offset, bytes = t->bytes;
             return true;
         };
-        if (!vis_.stage(vg, fd_, find, err)) return fail("vision: " + err);
+        const bool vis_disk = req.vision_io == "disk";
+        if (!vis_.stage(vg, fd_, find, err, vis_disk, vis_disk && req.vision_cache_seconds > 0)) return fail("vision: " + err);
         vision_extra = vision_room(pack_, true, has_drafter());
-        basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM, a request's pictures take %.2f GiB "
+        basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB %s, a request's pictures take %.2f GiB "
                           "of the card while they are read, %.2f GiB of it lent by the prompt path's buffers",
-                          (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB,
+                          (double) vis_.weights_bytes() / (double) kGiB,
+                          vis_disk ? "streamed from disk on demand (0 MiB RAM at rest)" : "staged in page-locked RAM",
+                          (double) vis_.region_bytes() / (double) kGiB,
                           (double) PromptPath::bytes(g, has_drafter(), pack_.has_stq) / (double) kGiB);
     }
 

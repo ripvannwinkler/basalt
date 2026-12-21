@@ -467,18 +467,21 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     // handle) comes out of the card's spare, which is there for the kernels' modules.
     uint64_t vision_room = 0, vision_modules = 0;
     if (req.vision) {
+        const bool vis_disk = req.vision_io == "disk";
         size_t before = 0, after = 0, total = 0;
         basalt::core::gpu_mem_info(&before, &total);
-        if (!vis_.stage(pack_.vision, g.n_embd, g.image_cells, err)) return fail("vision: " + err);
+        if (!vis_.stage(pack_.vision, g.n_embd, g.image_cells, err, vis_disk)) return fail("vision: " + err);
         basalt::core::gpu_mem_info(&after, &total);
         vision_modules = std::min<uint64_t>(before > after ? before - after : 0, kCardSpare / 4);
         const uint64_t region = vis_.region_bytes(), lent = PromptPath::bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_);
         vision_room = region > lent ? region - lent : 0;
         vis_.set_lender({[this](uint64_t bytes, std::string& e) { return lend_room(bytes, e); }, [this] { refill(); }});
-        basalt::log::info("basalt gemma4", "image encoder: %.2f GiB staged in page-locked RAM (its kernels' %.0f MiB inside the "
+        basalt::log::info("basalt gemma4", "image encoder: %.2f GiB %s (its kernels' %.0f MiB inside the "
                           "card's spare), a request's pictures take %.2f GiB of the card while they are read, lent by the prompt "
                           "path's buffers (%.2f GiB)",
-                          (double) vis_.weights_bytes() / (double) kGiB, (double) vision_modules / (double) kMiB,
+                          (double) vis_.weights_bytes() / (double) kGiB,
+                          vis_disk ? "on disk on demand (0 MiB RAM at rest)" : "staged in page-locked RAM",
+                          (double) vision_modules / (double) kMiB,
                           (double) region / (double) kGiB, (double) lent / (double) kGiB);
     }
 

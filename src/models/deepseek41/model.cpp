@@ -332,9 +332,17 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     if (card == 0) {
         s.host.open = [this](std::string& err) {
             if (tiers_.vision && !vision_blas().open(err)) return false;
+            if (tiers_.vision && tiers_.vision_io != "disk") {
+                auto mp = std::make_unique<vision::Mmproj>();
+                if (!open_mmproj(*mp, err)) return false;
+                cached_mmproj_ = std::move(mp);
+            }
             return prompt_host_.open(*this, 0, sessions(), tiers_.vision, err);
         };
-        s.host.bytes = [this] { return prompt_host_.bytes() + (engram_ ? engram_->ram_bytes() : 0); };
+        s.host.bytes = [this] {
+            return prompt_host_.bytes() + (engram_ ? engram_->ram_bytes() : 0) +
+                   (cached_mmproj_ ? pack_.vision.size() : 0);
+        };
     }
     s.host.set_ring = [this](int pieces, std::string& err) {
         if (pieces <= prompt_host_.ring_pieces) return true;
@@ -486,6 +494,31 @@ bool DsModel::open_mmproj(vision::Mmproj& mp, std::string& err) const {
         return false;
     }
     return mp.open(pack_.vision, err, "deepseek41v");
+}
+
+bool DsModel::acquire_mmproj(const vision::Mmproj*& out, vision::Mmproj& scratch, std::string& err) const {
+    if (cached_mmproj_) {
+        out = cached_mmproj_.get();
+        return true;
+    }
+    const bool want_cache =
+        tiers_.vision_io != "disk" ||
+        (tiers_.vision_cache_seconds > 0 &&
+         platform::available_memory() >= pack_.vision.size() + platform::ram_reserve() + (512ull << 20));
+    if (want_cache) {
+        auto mp = std::make_unique<vision::Mmproj>();
+        if (!open_mmproj(*mp, err)) return false;
+        cached_mmproj_ = std::move(mp);
+        out = cached_mmproj_.get();
+        return true;
+    }
+    if (!open_mmproj(scratch, err)) return false;
+    out = &scratch;
+    return true;
+}
+
+void DsModel::release_vision_cache() const {
+    if (tiers_.vision_io == "disk") cached_mmproj_.reset();
 }
 
 model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {

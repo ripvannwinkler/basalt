@@ -70,6 +70,11 @@ struct CommonOptions {
     /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
     /// for the models with an n-gram table
     std::string ple_io = model::flag_default::ple_io;
+    /// --vision-io disk|ram: where the in-engine vision encoder keeps its weights at rest ("disk" = 0 MiB RAM at rest,
+    /// on-demand streaming/loading; "ram" = pinned in host RAM at startup)
+    std::string vision_io = "disk";
+    /// --vision-cache-seconds S: with --vision-io disk, seconds to retain host vision weights between requests (0 = free immediately)
+    int vision_cache_seconds = model::flag_default::vision_cache_seconds;
     int diag_rows = model::flag_default::diag_rows;
     /// --diag-gpu-cut N: diagnostic, a two-card split's second card from layer N on, whatever the shares give (0: off)
     int diag_gpu_cut = model::flag_default::diag_gpu_cut;

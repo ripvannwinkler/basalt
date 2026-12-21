@@ -104,6 +104,7 @@ public:
     Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
 
     void images_done() override { m_.vision_detach(); }
+    void release_vision_cache() override { m_.vision_release_cache(); }
     Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid,
                               const model::PrefillCallbacks&) override;
 

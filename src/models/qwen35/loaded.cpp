@@ -378,6 +378,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     o.layer_end = split_at_;
     o.layer_bytes = layer_weights(gg, g.n_layers);
     if (o.vision) {
+        o.vision_disk = req.vision_io == "disk";
         core::ModelFile file;
         core::ModelSources srcs;
         if (!file.open(path, err)) return false;

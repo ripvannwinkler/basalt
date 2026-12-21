@@ -15,13 +15,14 @@ ImageEncoder::~ImageEncoder() { release(); }
 
 size_t ImageEncoder::weights_bytes() const { return enc_ ? enc_->weights_bytes() : 0; }
 
-bool ImageEncoder::stage(const core::FileRange& section, int n_embd, std::string& err) {
+bool ImageEncoder::stage(const core::FileRange& section, int n_embd, std::string& err, bool disk_io) {
     if (section.empty() || section.bytes == 0) { err = "--vision needs the pack's vision/mmproj section (convert with --mmproj)"; return false; }
     vision::Mmproj mp;
     auto e = std::make_unique<vision::CudaEncoder>();
-    if (!mp.open(section, err, kProjector) || !e->stage(mp, true, err) || !e->create(err)) return false;
+    if (!mp.open(section, err, kProjector) || !e->stage(mp, !disk_io, err) || !e->create(err)) return false;
     if (mp.hp().proj != n_embd) { err = "the vision projector's width differs from the model's"; return false; }
     mp.release();
+    disk_io_ = disk_io;
     enc_ = std::move(e);
     // the warm-up: a full-size gray picture in a region of its own, freed before the tier is sized
     const vision::Image gray{2048, 2048, std::vector<uint8_t>((size_t) 2048 * 2048 * 3, 128)};
@@ -31,8 +32,17 @@ bool ImageEncoder::stage(const core::FileRange& section, int n_embd, std::string
     model::ImageGrid grid;
     const bool ok = plan_image(gray.w, gray.h, plan, err) && encode(gray, plan, rows, n, grid, err);
     release();
-    if (!ok) enc_.reset();
+    if (!ok) {
+        enc_.reset();
+    } else if (disk_io_) {
+        enc_->set_source(section, kProjector, false);
+        enc_->release_staged();
+    }
     return ok;
+}
+
+void ImageEncoder::release_cache() {
+    if (disk_io_ && enc_) enc_->release_staged();
 }
 
 // sized for this picture and no smaller than a typical one, so a few pictures of a request share one region

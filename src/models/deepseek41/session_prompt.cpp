@@ -143,15 +143,17 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     vision::Image& img = image_->picture;
     if (!vision::decode_image(data, bytes, img, err)) return {model::Status::Error, err};
     // The encoder's weights and this picture's work buffers go above the VRAM reserve: in what the tier's extra copies
-    // leave, else in the room of all its copies; images_done gives it back. The room is read on the encoder's card.
+    // leave, then in the fewest 128 MiB segments of copies needed (bounded lend), falling back to lend_all only when
+    // partial lend cannot satisfy it; images_done gives them back. The room is read on the encoder's card.
     const auto above_floor = [&] {
         size_t free_b = 0, total_b = 0;
         if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return true;
         return !t0 || free_b >= t0->free_floor();
     };
-    const auto lend = [&] {
+    const auto lend = [&](uint64_t need, bool force_all = false) {
         if (!t0) return false;
         cudaStreamSynchronize(stream_on(0));
+        if (!force_all && t0->partial_lend() && t0->lend(need)) return true;
         t0->lend_all();
         return true;
     };
@@ -160,22 +162,34 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
         cudaStreamSynchronize(stream_on(0));
         vis_borrowed_ = true;
         if (t0) t0->shrink();
-        vision::Mmproj mp;
-        if (!m_.open_mmproj(mp, err)) { images_done(); return {model::Status::Error, err}; }
+        vision::Mmproj mp_scratch;
+        const vision::Mmproj* mp = nullptr;
+        if (!m_.acquire_mmproj(mp, mp_scratch, err)) { images_done(); return {model::Status::Error, err}; }
+        const uint64_t proj_need = m_.pack().vision.size() + (128ull << 20);
         vis_ = std::make_unique<VisionEncoder>();
-        bool loaded = vis_->init(mp, m_.vision_blas(), err);
-        if (!loaded && lend()) {
+        bool loaded = vis_->init(*mp, m_.vision_blas(), err);
+        if (!loaded && lend(proj_need)) {
             vis_ = std::make_unique<VisionEncoder>();
             err.clear();
-            loaded = vis_->init(mp, m_.vision_blas(), err);
+            loaded = vis_->init(*mp, m_.vision_blas(), err);
+        }
+        if (!loaded && lend(proj_need, true)) {
+            vis_ = std::make_unique<VisionEncoder>();
+            err.clear();
+            loaded = vis_->init(*mp, m_.vision_blas(), err);
         }
         if (!loaded) { images_done(); return {model::Status::Error, err}; }
-        vis_merge_ = mp.hp().merge;
-        vis_min_pixels_ = mp.hp().min_pixels;
+        vis_merge_ = mp->hp().merge;
+        vis_min_pixels_ = mp->hp().min_pixels;
     }
     const VisionPlan pl = plan_image(img.w, img.h, vis_merge_, vis_min_pixels_);
+    const uint64_t work_need = vis_->work_bytes(pl) + (64ull << 20);
     bool room = vis_->reserve(pl, err) && above_floor();
-    if (!room && lend()) {
+    if (!room && lend(work_need)) {
+        err.clear();
+        room = vis_->reserve(pl, err) && above_floor();
+    }
+    if (!room && lend(work_need, true)) {
         err.clear();
         room = vis_->reserve(pl, err) && above_floor();
     }
@@ -204,7 +218,7 @@ void Session::images_done() {
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) {
-            if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+            if (!t->reclaim(e, true)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
             t->grow_start();
         }
     }

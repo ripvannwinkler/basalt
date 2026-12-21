@@ -145,6 +145,8 @@
     "dump-residual": {"type": ["string", "number"], "description": "Write residual or head inputs as f32, for bisecting."},
     "dump-routing": {"type": ["string", "number"], "description": "Routed expert ids and weights per layer and position."},
     "no-capture": {"type": "boolean", "description": "Run layers directly, not as graphs. Needs `--no-pool`."},
+    "vision-io": {"enum": ["disk", "ram"], "description": "With `--vision dynamic`: `disk` keeps 0 MiB of vision weights in host RAM at rest and loads or streams them on demand; `ram` pins the whole vision encoder in host RAM at startup."},
+    "vision-cache-seconds": {"type": ["string", "number"], "description": "With `--vision-io disk`: seconds to keep loaded host vision weights cached in RAM after an image request before freeing back to 0 MiB (`0` frees immediately; VRAM is always returned immediately)."},
     "vision-external": {"type": "boolean", "description": "The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it)."},
     "no-prompt-skip": {"type": "boolean", "description": "DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"},
     "prompt-cache": {"type": ["string", "number"], "description": "Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start."},

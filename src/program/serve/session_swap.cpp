@@ -335,6 +335,16 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         }
     }
     session().images_done();
+    if (o.vision_io == "disk") {
+        if (o.vision_cache_seconds <= 0) {
+            session().release_vision_cache();
+            vision_cache_warm = false;
+            vision_last_used = {};
+        } else {
+            vision_last_used = Clock::now();
+            vision_cache_warm = true;
+        }
+    }
     // the server raises the refusal to the client; the engine log keeps it beside the cache and KV lines that explain it
     if (!fail.empty()) basalt::log::info("basalt serve", "the %s could not be read: %s", video ? "video" : "image", fail.c_str());
     if (!fail.empty()) std::printf("ENC ERR %s\n", fail.c_str());

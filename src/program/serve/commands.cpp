@@ -198,6 +198,7 @@ Flow Runtime::dispatch() {
             if (!batch_on()) {
                 stats_peer_slots();
                 slot_session(0).between_requests();
+                expire_vision_cache();
             }
             return Flow::next;
         }
@@ -215,6 +216,7 @@ Flow Runtime::dispatch() {
         // waits
         bool got = try_next_line(line), parking = true;
         int park_wait_ms = 0;   // >0: the wait is open only until a conversation ripens for parking, and for that long
+        if (!got && !asleep) expire_vision_cache();
         if (!got && !asleep && expire_idle_conversations()) stats_tick(true);   // after the read: a turn already waiting keeps its KV
         if (!got && !asleep) prefault_during_idle();
         std::string pe;
@@ -244,12 +246,18 @@ Flow Runtime::dispatch() {
                 if ((park_wait_ms = park_wait_ms_for(next_park_due())) == 0) break;
             }
         }
-        // with --conversation-idle-seconds the wait wakes now and then, so an abandoned conversation expires on a quiet engine
-        while (!asleep && !got && o.conversation_idle_seconds > 0) {
-            const int r = next_idle_line(kExpireCheckMs);
+        // with --conversation-idle-seconds or a warm host vision cache, the wait wakes to expire idle state
+        while (!asleep && !got && (o.conversation_idle_seconds > 0 || vision_cache_warm)) {
+            int wait_ms = kExpireCheckMs;
+            if (vision_cache_warm) {
+                const double rem = (double) o.vision_cache_seconds - idle_wall_seconds(vision_last_used, Clock::now());
+                wait_ms = std::min(wait_ms, std::max(100, (int) (rem * 1000.0) + 50));
+            }
+            const int r = next_idle_line(wait_ms);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             if ((got = r == 1 || try_next_line(line))) break;
             const BusyScope busy_scope("expire idle");
+            expire_vision_cache();
             if (expire_idle_conversations()) stats_tick(true);
         }
         if (!got && next_idle_line(-1) < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
@@ -310,7 +318,10 @@ Flow Runtime::dispatch() {
             }
             void model(bool down, std::string& err, std::string& reply) {
                 const BusyScope busy_scope(down ? "sleep" : "wake");
-                if (down) rt.shed_park_pool();
+                if (down) {
+                    rt.expire_vision_cache(true);
+                    rt.shed_park_pool();
+                }
                 rt.sleep_command(down, err, reply);
             }
             // asleep, the driver holds the engine's GPU state in RAM until the wake: the RAM guard judges no reading
