@@ -188,11 +188,30 @@ bool Session::split_window(int rows, int head, int64_t full_keys, float* logits,
         }
     }
     if (bk::cvec_tap_active()) {   // a tap run launches direct: a captured graph would skip the tap
-        for (int c = n - 1; c > 0; --c) {
-            const core::OnDevice on(m_.device_of(c));
-            split_card_body(c, rows, full_keys);
+        auto stream_of = [&](int c) { return c == 0 ? stream_ : sp.cards[(size_t) c].stream; };
+        for (int c = 0; c <= n; ++c) {
+            const core::OnDevice on(m_.device_of(c % n));
+            cudaStream_t st = c == n ? stream_ : stream_of(c);
+            if (c > 0) {
+                const int prev = (c - 1) % n;
+                const auto w = cudaStreamWaitEvent(st, sp.cards[(size_t) prev].done, 0);
+                if (w != cudaSuccess) {
+                    err = std::string("split stream wait: ") + cudaGetErrorString(w);
+                    return false;
+                }
+            }
+            if (c == n) {
+                split_head_body(rows, head, logits);
+            } else {
+                if (c > 0) split_card_body(c, rows, full_keys);
+                else split_main_body(rows, full_keys);
+                const auto e = cudaEventRecord(sp.cards[(size_t) c].done, st);
+                if (e != cudaSuccess) {
+                    err = std::string("split event record: ") + cudaGetErrorString(e);
+                    return false;
+                }
+            }
         }
-        split_main_body(rows, head, full_keys, logits);
         return true;
     }
     std::vector<core::CapturedGraph>* gs = nullptr;
