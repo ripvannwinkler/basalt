@@ -3,6 +3,7 @@ JSON response format."""
 from __future__ import annotations
 
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,14 +28,10 @@ class DateLine(unittest.TestCase):
             messages, tools, kwargs = d.openai_to_messages(req)
             return template.render(messages, tools=tools, **d.template_kwargs(kwargs))
 
-        with patch("serve.models.museglimmer.datetime") as clock:
-            clock.now.return_value = datetime(2026, 1, 2)
-            self.assertEqual(render(), HF)
-            clock.now.return_value = datetime(2026, 1, 3)
-            self.assertEqual(render(current_date="2026-01-02", reasoning_effort="high"),
-                             HF.replace("strength: 512", "strength: 256"))
-            for options in ({}, {"current_date": None}):
-                self.assertEqual(render(**options), HF.replace("2026-01-02", "2026-01-03"))
+        self.assertEqual(render(current_date="2026-01-02", reasoning_effort="high"),
+                         HF.replace("strength: 512", "strength: 256"))
+        for options in ({}, {"current_date": None}):
+            self.assertEqual(render(**options), HF.replace("\n\nCurrent date: 2026-01-02.", ""))
 
     def test_only_glimmer_reads_the_date_and_only_as_a_date(self):
         for value in ("2026-02-29", "20260102", "2026-01-02\nother", "", True, 1, [], {}):
