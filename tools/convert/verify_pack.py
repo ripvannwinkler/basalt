@@ -471,6 +471,7 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta, e
                     print(f"  {done}/{len(todo)} tensors checked", flush=True)
     finally:
         reader.close()
+        src.close()
     print(f"tensors: {len(todo)} checked, {len(mism)} differ, {len(skipped)} copied from --sections-from")
 
     # summary by role

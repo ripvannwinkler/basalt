@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 
 namespace basalt::models::museglimmer::vision {
 
@@ -335,36 +336,49 @@ uint64_t region_bytes(const Geometry& g, int cells) {
     return m.carve(nullptr, cells > 0 ? 4 * cells : g.max_patches()).bytes;
 }
 
-bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std::string& err, bool disk_io,
-                         bool allow_cache) {
-    auto m = std::make_unique<Impl>();
-    m->g = g;
-    const std::vector<Want> globals = lay_out(*m);
+static bool read_weights(ImageEncoder::Impl* m, int fd, const TensorFind& find,
+                         const std::vector<Want>& globals, std::string& err) {
+    const Geometry& g = m->g;
     const Slices& ls = m->ls;
     const int W = g.width, F = g.ff;
-    m->host_bytes = m->g_bytes + (uint64_t) g.layers * ls.bytes;
-    m->fd = fd;
-    m->disk_io = disk_io;
-    m->allow_cache = allow_cache;
-    auto record = [&](const std::string& name, int type, uint64_t bytes, uint64_t dst_off, bool widen,
-                      std::vector<DiskSlice>& out_slices) {
+    const bool record_only = m->disk_io;
+    std::vector<uint16_t> tmp;
+    auto read = [&](const std::string& name, int type, uint64_t bytes, uint8_t* dst, uint64_t dst_off, bool widen,
+                    std::vector<DiskSlice>& out_slices) {
         int t = 0;
         uint64_t off = 0, n = 0;
         if (!find(name, t, off, n) || t != type || n != bytes) {
             err = name + ": missing or not of the tower's shape";
             return false;
         }
-        out_slices.push_back(DiskSlice{off, bytes, dst_off, widen});
+        if (record_only) {
+            out_slices.push_back(DiskSlice{off, bytes, dst_off, widen});
+            return true;
+        }
+        uint8_t* into = dst;
+        if (widen) {
+            tmp.resize(bytes / 2);
+            into = (uint8_t*) tmp.data();
+        }
+        if (!platform::pread_all(fd, into, bytes, off)) {
+            err = "reading " + name + " failed";
+            return false;
+        }
+        if (widen) {
+            float* f = (float*) dst;
+            for (size_t i = 0; i < tmp.size(); ++i) f[i] = bf16f(tmp[i]);
+        }
         return true;
     };
     m->global_slices.reserve(globals.size());
     for (const Want& w : globals)
-        if (!record(w.name, w.type, w.bytes, (*m).*w.at, w.widen, m->global_slices)) return false;
+        if (!read(w.name, w.type, w.bytes, m->host + (*m).*w.at, (*m).*w.at, w.widen, m->global_slices)) return false;
     m->up_scale.resize((size_t) g.layers);
     m->layer_slices.resize((size_t) g.layers);
     for (int l = 0; l < g.layers; ++l) {
         auto& v = m->layer_slices[(size_t) l];
         v.reserve(12);
+        uint8_t* b = m->host ? m->host + m->g_bytes + (uint64_t) l * ls.bytes : nullptr;
         const std::string p = "v.blk." + std::to_string(l) + ".";
         float s2 = 0.f;
         int t = 0;
@@ -378,46 +392,64 @@ bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std:
             return false;
         }
         m->up_scale[(size_t) l] = s2;
-        if (!record(p + "ln1.weight", kTypeBF16, (uint64_t) W * 2, ls.ln1w, true, v) ||
-            !record(p + "ln1.bias", kTypeBF16, (uint64_t) W * 2, ls.ln1b, true, v) ||
-            !record(p + "ln2.weight", kTypeBF16, (uint64_t) W * 2, ls.ln2w, true, v) ||
-            !record(p + "ln2.bias", kTypeBF16, (uint64_t) W * 2, ls.ln2b, true, v) ||
-            !record(p + "attn_qkv.weight", kTypeMxfp8, mx8_bytes(3 * W, W), ls.qkv, false, v) ||
-            !record(p + "attn_qkv.bias", kTypeBF16, (uint64_t) 3 * W * 2, ls.qkv_b, true, v) ||
-            !record(p + "attn_out.weight", kTypeMxfp8, mx8_bytes(W, W), ls.out, false, v) ||
-            !record(p + "attn_out.bias", kTypeBF16, (uint64_t) W * 2, ls.out_b, true, v) ||
-            !record(p + "ffn_up.weight", kTypeNvfp4, planes_bytes(F, W), ls.up, false, v) ||
-            !record(p + "ffn_up.bias", kTypeBF16, (uint64_t) F * 2, ls.up_b, true, v) ||
-            !record(p + "ffn_down.weight", kTypeMxfp8, mx8_bytes(W, F), ls.down, false, v) ||
-            !record(p + "ffn_down.bias", kTypeBF16, (uint64_t) W * 2, ls.down_b, true, v))
+        if (!read(p + "ln1.weight", kTypeBF16, (uint64_t) W * 2, b + ls.ln1w, ls.ln1w, true, v) ||
+            !read(p + "ln1.bias", kTypeBF16, (uint64_t) W * 2, b + ls.ln1b, ls.ln1b, true, v) ||
+            !read(p + "ln2.weight", kTypeBF16, (uint64_t) W * 2, b + ls.ln2w, ls.ln2w, true, v) ||
+            !read(p + "ln2.bias", kTypeBF16, (uint64_t) W * 2, b + ls.ln2b, ls.ln2b, true, v) ||
+            !read(p + "attn_qkv.weight", kTypeMxfp8, mx8_bytes(3 * W, W), b + ls.qkv, ls.qkv, false, v) ||
+            !read(p + "attn_qkv.bias", kTypeBF16, (uint64_t) 3 * W * 2, b + ls.qkv_b, ls.qkv_b, true, v) ||
+            !read(p + "attn_out.weight", kTypeMxfp8, mx8_bytes(W, W), b + ls.out, ls.out, false, v) ||
+            !read(p + "attn_out.bias", kTypeBF16, (uint64_t) W * 2, b + ls.out_b, ls.out_b, true, v) ||
+            !read(p + "ffn_up.weight", kTypeNvfp4, planes_bytes(F, W), b + ls.up, ls.up, false, v) ||
+            !read(p + "ffn_up.bias", kTypeBF16, (uint64_t) F * 2, b + ls.up_b, ls.up_b, true, v) ||
+            !read(p + "ffn_down.weight", kTypeMxfp8, mx8_bytes(W, F), b + ls.down, ls.down, false, v) ||
+            !read(p + "ffn_down.bias", kTypeBF16, (uint64_t) W * 2, b + ls.down_b, ls.down_b, true, v))
             return false;
     }
+    return true;
+}
+
+bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std::string& err, bool disk_io,
+                         bool allow_cache) {
+    auto m = std::make_unique<Impl>();
+    m->g = g;
+    const std::vector<Want> globals = lay_out(*m);
+    const Slices& ls = m->ls;
+    m->host_bytes = m->g_bytes + (uint64_t) g.layers * ls.bytes;
+    m->fd = fd;
+    m->disk_io = disk_io;
+    m->allow_cache = allow_cache;
     if (disk_io) {
         m->unbuf_fd = platform::open_unbuffered(fd);
-    } else {
-        if (!cuda_ok(cudaHostAlloc((void**) &m->host, m->host_bytes, cudaHostAllocPortable), "pinning the encoder's weights", err))
-            return false;
-        if (!m->read_slices(m->global_slices, m->host, nullptr, err)) return false;
-        for (int l = 0; l < g.layers; ++l)
-            if (!m->read_slices(m->layer_slices[(size_t) l], m->host + m->g_bytes + (uint64_t) l * ls.bytes, nullptr, err))
-                return false;
+    } else if (!cuda_ok(cudaHostAlloc((void**) &m->host, m->host_bytes, cudaHostAllocPortable), "pinning the encoder's weights", err)) {
+        return false;
     }
+    // Only the caller touches CUDA. The CPU reader owns the pinned payload and scales
+    // until get() joins it, including when stream or cuBLAS setup fails.
+    auto weights = std::async(std::launch::async | std::launch::deferred, [&] {
+        return read_weights(m.get(), fd, find, globals, err);
+    });
+    std::string init_error;
     // the rotary frequencies as the reference makes them in float: 1 / theta^(2j / 48)
     for (int j = 0; j < 24; ++j) m->inv_freq[j] = 1.0f / std::pow(g.theta, (float) (2 * j) / 48.0f);
-    bool ok = cuda_ok(cudaStreamCreateWithFlags(&m->s, cudaStreamNonBlocking), "stream", err) &&
-              cuda_ok(cudaStreamCreateWithFlags(&m->cs, cudaStreamNonBlocking), "stream", err);
+    bool ok = cuda_ok(cudaStreamCreateWithFlags(&m->s, cudaStreamNonBlocking), "stream", init_error) &&
+              cuda_ok(cudaStreamCreateWithFlags(&m->cs, cudaStreamNonBlocking), "stream", init_error);
     for (int i = 0; ok && i < 2; ++i)
-        ok = cuda_ok(cudaEventCreateWithFlags(&m->ready[i], cudaEventDisableTiming), "event", err) &&
-             cuda_ok(cudaEventCreateWithFlags(&m->freed[i], cudaEventDisableTiming), "event", err);
-    ok = ok && blas_ok(cublasCreate(&m->blas), "cublasCreate", err);
-    if (!ok) return false;
+        ok = cuda_ok(cudaEventCreateWithFlags(&m->ready[i], cudaEventDisableTiming), "event", init_error) &&
+             cuda_ok(cudaEventCreateWithFlags(&m->freed[i], cudaEventDisableTiming), "event", init_error);
+    ok = ok && blas_ok(cublasCreate(&m->blas), "cublasCreate", init_error);
+    if (!weights.get()) return false;
+    if (!ok) {
+        err = init_error;
+        return false;
+    }
     cublasSetStream(m->blas, m->s);
     cublasSetMathMode(m->blas, CUBLAS_DEFAULT_MATH);
     impl_ = std::move(m);
     return true;
 }
 
-bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, std::string& err) {
+bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, int& w, int& h, std::string& err) {
     if (!impl_) {
         err = "started without --vision";
         return false;
@@ -433,6 +465,8 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>&
     const ImagePlan p = plan_image(src.w, src.h, impl_->g.max_image_tokens);
     const Rgb pic = resize_lanczos(src, p.w(), p.h());
     if (!run(pic, nullptr, 1, rows, err)) return false;
+    w = p.w();
+    h = p.h();
     n_rows = p.cells();
     return true;
 }

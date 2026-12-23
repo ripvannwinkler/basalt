@@ -3,6 +3,7 @@
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include <string>
+#include <vector>
 
 namespace basalt::core {
 struct ModelGeometry;

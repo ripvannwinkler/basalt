@@ -736,9 +736,10 @@ bool write_decensor_gguf(const std::string& path, const std::string& family, con
     return true;
 }
 
-bool load_cvec_files(const std::vector<std::pair<std::string, float>>& files, int64_t n_layers, int64_t n_embd,
-                     int64_t hc, int first_in, int last_in, int mode, int single_in, const std::vector<int>& devices,
-                     const std::string& arch, std::string& summary, std::string& err) {
+bool prepare_cvec_files(const std::vector<std::pair<std::string, float>>& files, int64_t n_layers, int64_t n_embd,
+                        int64_t hc, int first_in, int last_in, int mode, int single_in, const std::string& arch,
+                        PreparedCvec& out, std::string& err) {
+    out = PreparedCvec{};
     const bool is_project = mode != kernels::kCvecModeAdd;
     const int64_t L = n_layers, N = n_embd;
 
@@ -904,17 +905,33 @@ bool load_cvec_files(const std::vector<std::pair<std::string, float>>& files, in
         err = "the control vector has no direction in layers " + std::to_string(first) + ".." + std::to_string(last);
         return false;
     }
-    if (!kernels::cvec_upload(dir, s, total_dir, mode, first, last, N, hc, err)) return false;
-    if (!devices.empty() && !kernels::cvec_replicate_devices(devices, err)) return false;
+    out.dir = std::move(dir);
+    out.s = std::move(s);
+    out.n_dir = total_dir;
+    out.mode = mode;
+    out.first = first;
+    out.last = last;
+    out.single = single;
+    out.steered = steered;
+    out.identity = kernels::cvec_identity(out.dir, out.s, mode, first, last, N, hc);
+    return true;
+}
 
+bool load_cvec_files(const std::vector<std::pair<std::string, float>>& files, int64_t n_layers, int64_t n_embd,
+                     int64_t hc, int first_in, int last_in, int mode, int single_in, const std::vector<int>& devices,
+                     const std::string& arch, std::string& summary, std::string& err) {
+    PreparedCvec prep;
+    if (!prepare_cvec_files(files, n_layers, n_embd, hc, first_in, last_in, mode, single_in, arch, prep, err)) return false;
+    if (!kernels::cvec_upload(prep.dir, prep.s, prep.n_dir, mode, prep.first, prep.last, n_embd, hc, err)) return false;
+    if (!devices.empty() && !kernels::cvec_replicate_devices(devices, err)) return false;
     const char* mstr = mode == kernels::kCvecModeAdd ? "add"
                        : mode == kernels::kCvecModeProjectPos ? "project-pos"
                                                               : "project";
-    summary = std::string(mstr) + ":" + std::to_string(first) + "-" + std::to_string(last) +
-              (total_dir > 1 ? ":d" + std::to_string(total_dir) : "") +
-              (single >= 0 ? ":single" + std::to_string(single) : "");
+    summary = std::string(mstr) + ":" + std::to_string(prep.first) + "-" + std::to_string(prep.last) +
+              (prep.n_dir > 1 ? ":d" + std::to_string(prep.n_dir) : "") +
+              (prep.single >= 0 ? ":single" + std::to_string(prep.single) : "");
     basalt::log::info("basalt cvec", "control vector mode = %s, n_dir = %d, dir = %s, layers %d..%d (%d steered)",
-                      mstr, total_dir, single >= 0 ? "single" : "per-layer", first, last, steered);
+                      mstr, prep.n_dir, prep.single >= 0 ? "single" : "per-layer", prep.first, prep.last, prep.steered);
     return true;
 }
 

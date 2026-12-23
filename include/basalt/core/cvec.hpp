@@ -58,6 +58,24 @@ bool write_decensor_gguf(const std::string& path, const std::string& family, con
                          int32_t n_dir, const std::vector<int32_t>& active_layers,
                          const std::vector<std::vector<float>>& layer_bases, std::string& err);
 
+/// Host-side prepared control-vector buffers and their deterministic disk-cache identity.
+struct PreparedCvec {
+    std::vector<float> dir;
+    std::vector<float> s;
+    int n_dir = 1;
+    int mode = 0;
+    int first = 0, last = -1;
+    int single = -1;
+    int steered = 0;
+    std::string identity;
+};
+
+/// Load explicit 1D or 2D control-vector GGUF files on the host, orthonormalize in projection modes and compute the
+/// loaded-buffer identity. Does not touch CUDA.
+bool prepare_cvec_files(const std::vector<std::pair<std::string, float>>& files, int64_t n_layers, int64_t n_embd,
+                        int64_t hc, int first_in, int last_in, int mode, int single_in, const std::string& arch,
+                        PreparedCvec& out, std::string& err);
+
 /// Load explicit 1D or 2D control-vector GGUF files, orthonormalize in projection modes, upload to GPU and replicate
 /// across `devices`.
 bool load_cvec_files(const std::vector<std::pair<std::string, float>>& files, int64_t n_layers, int64_t n_embd,
