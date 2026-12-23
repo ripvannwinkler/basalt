@@ -94,7 +94,8 @@ class Hy4Parser:
             self.buf = ""
             return False
         t = self.t
-        end, calls = buf.find(t.think_end), buf.find(t.calls)
+        end = buf.find(t.think_end)
+        calls = buf.find(t.calls) if self.props else -1     # no tools offered: a call is text as written
         if end >= 0 and (calls < 0 or end < calls):
             if end:
                 out.append(Event("reasoning", buf[:end]))
@@ -119,7 +120,8 @@ class Hy4Parser:
             out.append(Event("content", buf))
             self.buf = ""
             return False
-        calls, end = buf.find(self.t.calls), buf.find(self.t.think_end)
+        calls = buf.find(self.t.calls) if self.props else -1
+        end = buf.find(self.t.think_end)
         if end >= 0 and (calls < 0 or end < calls):
             if end:
                 out.append(Event("content", buf[:end]))

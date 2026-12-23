@@ -70,6 +70,7 @@ struct CommonOptions {
     /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
     /// for the models with an n-gram table
     std::string ple_io = model::flag_default::ple_io;
+    int64_t engram_cache_rows = model::flag_default::ple_row_cache;
     bool ple_io_given = false;        ///< Explicit --ple-io suppresses automatic selection.
     /// --vision-io disk|ram: where the in-engine vision encoder keeps its weights at rest ("disk" = 0 MiB RAM at rest,
     /// on-demand streaming/loading; "ram" = pinned in host RAM at startup)

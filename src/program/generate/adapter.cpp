@@ -452,6 +452,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.ple_io = o.ple_io;
     lreq.vision_io = o.vision_io;
     lreq.vision_cache_seconds = o.vision_cache_seconds;
+    lreq.ple_row_cache = o.engram_cache_rows;
     lreq.rope = o.rope;
     lreq.route = o.route;
     lreq.kv_resident = o.kv_resident;
