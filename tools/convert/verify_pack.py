@@ -205,7 +205,7 @@ def parse_index(text: bytes) -> dict:
     return out
 
 
-def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None) -> bool:
+def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None, engram: str | None = None) -> bool:
     """Verify pack sections and tensor bytes in bounded windows without mapping whole files.
     `max_ram` (bytes): budget worker buffers (RAM_PER_WORKER each), lowering worker count to fit; on Windows the
     process working set also gets that hard maximum."""
@@ -219,10 +219,10 @@ def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None)
         import hy4flash_bf16
         return hy4flash_bf16.verify(pack, first_gguf, workers)
     with _working_set_cap(max_ram):
-        return _verify(pack, first_gguf, workers, max_ram, m, meta)
+        return _verify(pack, first_gguf, workers, max_ram, m, meta, engram)
 
 
-def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -> bool:
+def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta, engram: str | None = None) -> bool:
     t0 = time.time()
     w = max(1, int(workers))
     if max_ram is not None:
@@ -247,7 +247,8 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
     # own section is truncation.
     copied = frozenset(meta.get("sections_from", {}).get("copied", ()))
     own = frozenset(name for name, section in arch.own_sections.items() if section in copied)
-    src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t))
+    src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t),
+                        extra_paths=[Path(engram)] if engram else ())
     # The pack names tensors as the converter saw them, after the arch split any the GGUF writes fused.
     arch.split_source(src, {k: v for g in src.files for k, v in g.metadata.items()})
     conv = meta.get("conversions") or {}
@@ -524,6 +525,9 @@ def _main(argv=None) -> int:
     ap.add_argument("pack", help="the .basalt file")
     ap.add_argument("--gguf", action="append", metavar="FILE", required=True,
                     help="the source GGUF file(s), in shard order (repeat per shard)")
+    ap.add_argument("--engram", metavar="FILE",
+                    help="deepseek41 only: the model's standalone Engram-shard GGUF (split 6 of 6), when the model's own "
+                         "shards do not carry per_layer_token_embd.weight")
     ap.add_argument("--workers", type=int, default=16,
                     help="threads that checksum the sections and compare the tensors (default 16; each compares one "
                          "tensor at a time in bounded slices)")
@@ -533,7 +537,7 @@ def _main(argv=None) -> int:
                          "also cap the process working set. Not supported for BF16-source quantized packs")
     a = ap.parse_args(argv)
     try:
-        ok = verify(a.pack, a.gguf, a.workers, a.max_ram)
+        ok = verify(a.pack, a.gguf, a.workers, a.max_ram, engram=a.engram)
     except S.ConvertError as e:                     # a broken source is an error of the command, not a traceback
         print(f"verify_pack: {e}", file=sys.stderr)
         return 1

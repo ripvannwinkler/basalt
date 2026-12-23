@@ -120,10 +120,13 @@ def check_split(files) -> None:
 class SourceModel:
     """All shards of one model: name -> (GGUFFile, TensorInfo, shard path), in file order."""
 
-    def __init__(self, paths, described=frozenset(), size_of=None):
+    def __init__(self, paths, described=frozenset(), size_of=None, extra_paths=()):
         """`described`: tensors whose shard may stop after its header; their names land in `short`.
             `size_of(name, tensor)`: the bytes the tensor occupies (default: the GGUF block geometry), which for an
-            Engram table of type 43 (264 bytes a 256-value row) is not what the geometry says."""
+            Engram table of type 43 (264 bytes a 256-value row) is not what the geometry says.
+            `extra_paths`: side GGUFs that hold a tensor of its own outside the model's split (the standalone Engram
+            shard some quantizers publish as 6 of 6, where the model's own shards end at 5 of 5); their tensors join
+            `where`, their metadata stays out of `gguf_kv` (their split.* keys describe the side file, not the model)."""
         self.paths = [pathlib.Path(p) for p in paths]
         self.files = [GGUFFile(p) for p in self.paths]
         self.sizes = [p.stat().st_size for p in self.paths]
@@ -166,6 +169,19 @@ class SourceModel:
                 if n is not None and g.data_start + t.offset + n > size and t.name in described:
                     self.short.add(t.name)
                 elif n is None or g.data_start + t.offset + n > size:
+                    raise ConvertError(f"{p.name}: unsupported or truncated tensor {t.name}")
+                if t.name in self.where:
+                    raise ConvertError(f"{p.name}: duplicate tensor {t.name}")
+                self.where[t.name] = (g, t, p)
+        self.extra_paths = [pathlib.Path(p) for p in extra_paths]
+        for p in self.extra_paths:
+            g = GGUFFile(p)
+            size = p.stat().st_size
+            for t in g.tensors:
+                if EXPERT_ANY_RE.match(t.name) and not EXPERT_RE.match(t.name):
+                    raise ConvertError(f"{p.name}: unsupported expert tensor {t.name}")
+                n = self.size_of(t.name, t)
+                if n is None or g.data_start + t.offset + n > size:
                     raise ConvertError(f"{p.name}: unsupported or truncated tensor {t.name}")
                 if t.name in self.where:
                     raise ConvertError(f"{p.name}: duplicate tensor {t.name}")

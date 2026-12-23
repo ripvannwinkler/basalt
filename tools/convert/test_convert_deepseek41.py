@@ -47,7 +47,7 @@ class DeepSeek41Test(unittest.TestCase):
         convert.export_tokenizer = self._orig
         self.tmp.cleanup()
 
-    def write_model(self, path, table_type="IQ4_NL"):
+    def write_model(self, path, table_type="IQ4_NL", include_engram=True):
         """A tiny deepseek41 GGUF whose Engram table is `table_type`; every raw tensor lands in self.raw."""
         rng = np.random.default_rng(3)
         g = GGUFWriter()
@@ -76,7 +76,10 @@ class DeepSeek41Test(unittest.TestCase):
             g.add_raw(name, shape, ty, data)
 
         raw("token_embd.weight", [256, 3], "Q6_K", 3)
-        raw("per_layer_token_embd.weight", [256, ROWS], table_type, ROWS * 256 // ENGRAM_BLOCK_VALUES[table_type])
+        table = rng.bytes(BLOCK[table_type] * (ROWS * 256 // ENGRAM_BLOCK_VALUES[table_type]))
+        self.raw["per_layer_token_embd.weight"] = table
+        if include_engram:
+            g.add_raw("per_layer_token_embd.weight", [256, ROWS], table_type, table)
         for l in range(N_LAYERS):
             g.add_f32(f"blk.{l}.ffn_gate_inp.weight", rng.standard_normal((8, N_EXPERT)))
             g.add_f32(f"blk.{l}.attn_norm.weight", rng.standard_normal(8))
@@ -85,10 +88,31 @@ class DeepSeek41Test(unittest.TestCase):
                 raw(f"blk.{l}.ffn_{role}_exps.weight", [256, 2, N_EXPERT], ty, 2 * N_EXPERT)
         return g.write(path)
 
+    def write_engram(self, path, table_type="IQ4_NL"):
+        """The standalone Engram shard some quantizers publish as shard 6 of 6 beside a 5-shard model."""
+        g = GGUFWriter()
+        g.add("general.name", "Tiny-DS Engram tables")
+        g.add("general.description", "Shard 6 of 6")
+        g.add("split.no", 5, "u32")
+        g.add("split.count", 6, "u32")
+        g.add("split.tensors.count", 1, "u32")
+        g.add_raw("per_layer_token_embd.weight", [256, ROWS], table_type, self.raw["per_layer_token_embd.weight"])
+        return g.write(path)
+
+    def full_tokenizer_files(self, first, out_dir):
+        d = Path(out_dir) / "tokenizer"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "tokenizer.json").write_bytes(b"{}")
+        (d / "vocab.json").write_text(json.dumps({t: i for i, t in enumerate(TOKENS)}))
+        (d / "merges.txt").write_text("")
+        (d / "token_type.json").write_text("{}")
+        (d / "chat_template.jinja").write_text(CHAT_TEMPLATE)
+        return sorted(d.iterdir())
+
     def args(self, **kw):
         d = dict(gguf=[str(self.gguf)], mmproj=None, out=str(self.t / "out.basalt"), mtp_source=None, mtp_dense=None,
                  draft_vocab=None, profile=None, profile_from=None, hc8=None, name="Tiny", compat_bf16=False,
-                 no_vision=False, force=False, sections_from=None)
+                 no_vision=False, force=False, sections_from=None, engram=None)
         d.update(kw)
         return type("A", (), d)()
 
@@ -261,11 +285,17 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertNotIn("dspark/gguf", m.names())
         self.assertNotIn("dspark", json.loads(m.read("meta")))
 
-    def test_foreign_or_bf16_dspark_is_refused(self):
+    def test_foreign_or_f16_dspark_is_refused(self):
         with self.assertRaises(SystemExit):
             convert.convert(self.args(dspark=str(self.gguf)))
         with self.assertRaises(SystemExit):
-            convert.convert(self.args(dspark=str(self.drafter(fc="BF16"))))
+            convert.convert(self.args(dspark=str(self.drafter(fc="F16"))))
+
+    def test_bf16_dspark_is_accepted(self):
+        d = self.drafter(fc="BF16")
+        convert.convert(self.args(dspark=str(d)))
+        m = ModelFile(str(self.t / "out.basalt"))
+        self.assertEqual(m.read("dspark/gguf"), d.read_bytes())
 
     def into_args(self, **kw):
         d = dict(into=str(self.t / "out.basalt"), dspark=None, undo_dir=str(self.t / "undo"), roll_back=False)
@@ -325,6 +355,21 @@ class DeepSeek41Test(unittest.TestCase):
         p = g.write(self.t / "bad-00001-of-00001.gguf")
         with self.assertRaises(SystemExit):
             convert.convert(self.args(gguf=[str(p)]))
+
+    def test_standalone_engram_shard_converts_and_verifies(self):
+        main = self.write_model(self.t / "main.gguf", include_engram=False)
+        engram = self.write_engram(self.t / "Engram-IQ4_NL.gguf")
+        orig, convert.export_tokenizer = convert.export_tokenizer, self.full_tokenizer_files
+        try:
+            convert.convert(self.args(gguf=[str(main)], engram=str(engram)))
+            out = self.t / "out.basalt"
+            m = ModelFile(str(out))
+            self.assertEqual(m.read("engram"), self.raw["per_layer_token_embd.weight"])
+            self.assertTrue(verify_pack.verify(str(out), str(main), workers=1, engram=str(engram)))
+        finally:
+            convert.export_tokenizer = orig
+        with self.assertRaises(SystemExit):   # the model's own shards lack the table: refused without --engram
+            convert.convert(self.args(gguf=[str(main)], out=str(self.t / "no.basalt")))
 
 
 if __name__ == "__main__":

@@ -31,8 +31,8 @@ def check_dspark(path: Path) -> None:
     if g.metadata.get("general.architecture") != "dflash":
         die(f"{path} is not a DSpark (dflash) drafter GGUF")
     for t in g.tensors:
-        if t.name == "fc.weight" and t.type_name in ("BF16", "F16", "F32"):
-            die(f"{path}: {t.name} is {t.type_name}, which no decode kernel reads; take the Q8_0 drafter")
+        if t.name == "fc.weight" and t.type_name in ("F16", "F32"):
+            die(f"{path}: {t.name} is {t.type_name}, which no decode kernel reads; take the Q8_0 or BF16 drafter")
 
 
 def add_dense_i8(a) -> None:

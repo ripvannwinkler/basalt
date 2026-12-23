@@ -23,6 +23,8 @@
 
 Inputs
   --gguf FILE        the model's GGUF: shard 1 of a split model (the others are found beside it) or --gguf per shard
+  --engram FILE      deepseek41 only: the model's standalone Engram-shard GGUF (split 6 of 6, as ISTA-DASLab publishes
+                     it), when the model's own shards do not carry per_layer_token_embd.weight
   --sections-from BASE.basalt  with --gguf: the drafter, DSpark and vision sections are copied from BASE byte for byte
                      (BASE's vocabulary must be the GGUF's; an unused id may be [PADn] in one and <|reserved_token_n|> in
                      the other); replaces --mmproj, --mtp-*, --draft-vocab and --dspark. A tensor with a section of its own
@@ -294,6 +296,12 @@ def convert(a) -> None:
             head = f.read(1 << 20)
         if head[:4] != b"GGUF" or arch.projector_type.encode() not in head:
             die(f"{a.mmproj} is not a {arch.projector_type} projector GGUF")
+    engram = Path(a.engram) if getattr(a, "engram", None) else None
+    if engram is not None:
+        if arch.name != "deepseek41":
+            die(f"--engram is for deepseek41 packs; this GGUF is {arch.name}")
+        if not engram.is_file():
+            die(f"missing input: {engram}")
     if a.sections_from:
         base = ModelFile(a.sections_from, one_file=True) if Path(a.sections_from).is_file() else die(f"missing input: {a.sections_from}")
         if a.mtp_source or a.mtp_dense or a.draft_vocab or a.mmproj or a.no_vision or getattr(a, "dspark", None):
@@ -316,7 +324,8 @@ def convert(a) -> None:
     try:
         print("reading the source GGUFs ...", flush=True)
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
-                              size_of=lambda name, t: arch.own_section_bytes(name, t))
+                              size_of=lambda name, t: arch.own_section_bytes(name, t),
+                              extra_paths=[engram] if engram is not None else ())
         arch.split_source(model, {k: v for g in model.files for k, v in g.metadata.items()})
         kv, tensors = source_tensors(model, arch.own_sections)
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
@@ -587,6 +596,9 @@ def main():
                          "else from the checkpoint or the GGUF")
     ap.add_argument("--gguf", action="append", metavar="FILE",
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
+    ap.add_argument("--engram", metavar="FILE",
+                    help="deepseek41 only: the model's standalone Engram-shard GGUF (split 6 of 6, as ISTA-DASLab publishes "
+                         "it), when the model's own shards do not carry per_layer_token_embd.weight")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
@@ -707,6 +719,10 @@ def main():
                          "--workers and --force, and no other operation")
     if a.chat_template and not a.exl3:
         ap.error("--chat-template goes with --exl3; a --checkpoint pack takes the checkpoint's own chat_template.jinja")
+    if a.engram and (not a.gguf or a.checkpoint or a.exl3 or a.sections_from):
+        ap.error("--engram goes with a --gguf conversion or --verify")
+    if a.engram and not Path(a.engram).is_file():
+        ap.error(f"missing input: {a.engram}")
     if a.mlp_nvfp4 and (not a.checkpoint or a.sections_from or a.requant_dense_q6k):
         ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
@@ -799,7 +815,7 @@ def main():
             ap.error("--verify takes --gguf and nothing else")
         import verify_pack
         try:
-            ok = verify_pack.verify(a.verify, a.gguf, a.workers)
+            ok = verify_pack.verify(a.verify, a.gguf, a.workers, engram=a.engram)
         except S.ConvertError as e:
             die(str(e))
         sys.exit(0 if ok else 1)
