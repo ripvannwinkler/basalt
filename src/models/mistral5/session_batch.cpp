@@ -70,6 +70,20 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     std::copy(v.w.tokens.begin(), v.w.tokens.end(), io);
     std::copy(v.w.positions.begin(), v.w.positions.end(), io + b.w.R);
     cudaMemcpyAsync(b.w.io, io, (size_t) 2 * b.w.R * 4, cudaMemcpyHostToDevice, stream_);
+    if (EngramBridge* eb = m_.engram_bridge(); eb && eb->active()) {
+        std::vector<EngramBridge::SeqSlice> slices;
+        slices.reserve(segs_.size());
+        for (const Seg& sg : segs_) {
+            const int64_t pref = std::min<int64_t>(sg.pos, (int64_t) sg.s->hist_.size());
+            slices.push_back({sg.s->hist_.data(), pref, v.w.tokens.data() + sg.row0, sg.row0, sg.rows});
+        }
+        float* hr = b.eng.batch_rows_h + (size_t) slot * b.w.R * kEngramGraftRowDim;
+        float* hk = b.eng.batch_keep_h + (size_t) slot * b.w.R;
+        if (!eb->fetch_batch(slices.data(), (int) slices.size(), v.w.rows, hr, hk, err)) return false;
+        cudaMemcpyAsync(b.eng.batch_rows_d, hr, (size_t) v.w.rows * kEngramGraftRowDim * sizeof(float),
+                        cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(b.eng.batch_keep_d, hk, (size_t) v.w.rows * sizeof(float), cudaMemcpyHostToDevice, stream_);
+    }
     stage_row_kv(slot, false);
     cudaEventRecord(b.stage_ev[slot], stream_);
     return check(err);

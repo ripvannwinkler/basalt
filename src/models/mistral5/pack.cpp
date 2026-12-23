@@ -165,6 +165,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = "experts.layout lists no experts for layer " + std::to_string(l);
             return false;
         }
+    if (!parse_engram_graft(p.file, p.geo, p.engram, err)) return false;
     return true;
 }
 

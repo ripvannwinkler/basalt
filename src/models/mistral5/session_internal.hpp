@@ -111,6 +111,13 @@ struct BatchScratch {
         float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *lp = nullptr, *lp_scr = nullptr;
     } dr;
     cudaEvent_t stage_ev[kStage] = {};
+    /// Optional Engram graft staging and projection buffers (allocated only when the pack has an Engram graft).
+    struct {
+        float *solo_rows_d = nullptr, *solo_keep_d = nullptr, *solo_kv_d = nullptr;
+        float *solo_rows_h = nullptr, *solo_keep_h = nullptr;
+        float *batch_rows_d = nullptr, *batch_keep_d = nullptr, *batch_kv_d = nullptr;
+        float *batch_rows_h = nullptr, *batch_keep_h = nullptr;
+    } eng;
     const uint8_t** row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
     const uint8_t** row_kv_h = nullptr;   // pinned [kStage][...]: its staging
     GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
@@ -127,7 +134,7 @@ struct BatchScratch {
 /// The shared scratch, the batch window's of `rows` rows for `context` positions (rows 0: none).
 /// Without `need_lp` / `need_draft_screen` / `need_draft_logits`, as batch_bytes.
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err,
-                bool need_lp = true, bool need_draft_screen = true, bool need_draft_logits = true);
+                bool need_lp = true, bool need_draft_screen = true, bool need_draft_logits = true, bool has_engram = false);
 
 class Session;
 struct TpPrompt;
@@ -291,7 +298,8 @@ private:
     model::Result ensured(int64_t positions);
     int64_t keys_of(int64_t last) const;
     // session_forward.cpp
-    void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
+    bool stage(Work& w, const int32_t* tokens, int rows, int64_t pos0, std::string& err, bool with_engram = true);
+    void apply_engram(Work& w, int rows);
     /// `vhead`: the head in its two stages, exact only on the rows a greedy pick or a list of at most kSamplerNarrowMax reads
     /// (1), or those and every row within kVheadDepth of the best (2: min_p with no top_k).
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead = 0);
@@ -470,6 +478,10 @@ private:
     bool any_head_ = false;
     bool vis_borrowed_ = false;
     int64_t vis_boundary_ = -1;   // the tier boundary saved for images_done()
+    const int32_t* prompt_eng_prefix_ = nullptr;
+    int64_t prompt_eng_prefix_len_ = 0;
+    const int32_t* prompt_eng_toks_ = nullptr;
+    int prompt_eng_off_ = 0;
 };
 
 }  // namespace basalt::models::mistral5

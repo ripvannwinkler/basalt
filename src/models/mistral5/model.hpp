@@ -136,6 +136,11 @@ public:
     void draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, void* stream);
     const float* readout(int rank = 0) const { return readout_[rank]; }
     const float* output_norm(int rank = 0) const { return output_norm_[rank]; }
+    /// Optional cross-tokenizer Engram graft (null for stock Mistral 5 packs).
+    EngramBridge* engram_bridge() const { return engram_bridge_.get(); }
+    const uint16_t* engram_kv() const { return engram_kv_; }
+    const float* engram_gate() const { return engram_gate_; }
+    unsigned long long* engram_active_counter() const { return engram_active_count_; }
     KvFmt kv_fmt() const { return kv_; }
     int device(int rank = 0) const { return rank == 0 ? device_ : dev1_; }
     const model::LoadRequest& flags() const { return flags_; }
@@ -285,6 +290,10 @@ private:
     std::mutex dctx_mu_;
     const float* readout_[2] = {};
     const float* output_norm_[2] = {};
+    std::unique_ptr<EngramBridge> engram_bridge_;
+    const uint16_t* engram_kv_ = nullptr;
+    const float* engram_gate_ = nullptr;
+    unsigned long long* engram_active_count_ = nullptr;
     uint64_t weight_bytes_ = 0;
     KvFmt kv_ = KvFmt::Fp8;
     int device_ = 0, fd_ = -1;

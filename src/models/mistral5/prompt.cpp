@@ -55,8 +55,12 @@ PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {
 
 PromptPath::~PromptPath() {
     free_all();
-    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_})
+    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, eng_ev_[0], eng_ev_[1]})
         if (e) cudaEventDestroy(e);
+    for (int i = 0; i < 2; ++i) {
+        if (eng_rows_h_[i]) cudaFreeHost(eng_rows_h_[i]);
+        if (eng_keep_h_[i]) cudaFreeHost(eng_keep_h_[i]);
+    }
     if (io_h_) cudaFreeHost(io_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (copy_) cudaStreamDestroy(copy_);
@@ -134,6 +138,18 @@ bool PromptPath::init(std::string& err) {
     }
     blas_ = h;
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+    if (m_.engram_bridge()) {
+        for (int i = 0; i < 2; ++i) {
+            if (cudaEventCreateWithFlags(&eng_ev_[i], cudaEventDisableTiming) != cudaSuccess ||
+                cudaHostAlloc((void**) &eng_rows_h_[i], (size_t) kEngMicro * kEngramGraftRowDim * sizeof(float),
+                              cudaHostAllocDefault) != cudaSuccess ||
+                cudaHostAlloc((void**) &eng_keep_h_[i], (size_t) kEngMicro * sizeof(float), cudaHostAllocDefault) !=
+                    cudaSuccess) {
+                err = "cannot allocate prompt engram graft staging";
+                return false;
+            }
+        }
+    }
     return open_bounce(err);
 }
 
@@ -741,6 +757,68 @@ void PromptPath::gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint
                                           x, CUDA_R_16BF, (int) K, &beta, y, CUDA_R_32F, (int) ld_y, CUBLAS_COMPUTE_32F,
                                           CUBLAS_GEMM_DEFAULT);
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("mistral5 prompt bf16: cuBLAS status " + std::to_string((int) e));
+}
+
+bool PromptPath::apply_engram(const int32_t* prefix, int64_t prefix_len, const int32_t* pass_tokens, int pass_offset,
+                              int chunk_rows, float* streams, cudaStream_t st, std::string& err) {
+    EngramBridge* eb = m_.engram_bridge();
+    if (!eb || !eb->active() || !pass_tokens || chunk_rows <= 0) return true;
+    const Geometry& g = m_.geo();
+    const int64_t E = g.n_embd;
+    const int64_t kv_rows = (int64_t) (kStreams + 1) * E;
+
+    // Slice dead w_->proj (guaranteed >= 36 MiB at kMinChunk=512; we need 21.0 MiB for kEngMicro=256).
+    uint8_t* base = reinterpret_cast<uint8_t*>(w_->proj);
+    auto align256 = [](size_t n) { return (n + 255u) & ~size_t(255u); };
+    const size_t sz_rows = align256((size_t) kEngMicro * kEngramGraftRowDim * sizeof(float));
+    const size_t sz_bf16 = align256((size_t) kEngMicro * kEngramGraftRowDim * sizeof(uint16_t));
+    const size_t sz_kv = align256((size_t) kEngMicro * (size_t) kv_rows * sizeof(float));
+    float* d_rows = reinterpret_cast<float*>(base);
+    uint16_t* d_bf16 = reinterpret_cast<uint16_t*>(base + sz_rows);
+    float* d_kv = reinterpret_cast<float*>(base + sz_rows + sz_bf16);
+    float* d_keep = reinterpret_cast<float*>(base + sz_rows + sz_bf16 + sz_kv);
+
+    EngramGraftArgs ea = eb->args();
+    ea.n_embd = (int) E;
+    ea.rms_eps = g.rms_eps;
+
+    int mb = 0;
+    int32_t ctx_prev[32];
+    const int max_prev = std::min(31, std::max(0, m_.pack().engram.window_tokens - 1));
+    for (int r0 = 0; r0 < chunk_rows; r0 += kEngMicro, ++mb) {
+        const int bn = std::min(kEngMicro, chunk_rows - r0);
+        const int slot = mb & 1;
+        if (mb >= 2 && cudaEventSynchronize(eng_ev_[slot]) != cudaSuccess) {
+            err = "prompt engram staging sync failed";
+            return false;
+        }
+        const int64_t g_off = (int64_t) pass_offset + r0;
+        const int64_t total_prev = prefix_len + g_off;
+        const int ctx_len = (int) std::min<int64_t>(max_prev, total_prev);
+        for (int j = 0; j < ctx_len; ++j) {
+            const int64_t pos = total_prev - ctx_len + j;
+            ctx_prev[j] = pos < prefix_len ? prefix[pos] : pass_tokens[pos - prefix_len];
+        }
+        if (!eb->fetch_seq(ctx_prev, ctx_len, pass_tokens + g_off, bn, eng_rows_h_[slot], eng_keep_h_[slot], err))
+            return false;
+        if (cudaMemcpyAsync(d_rows, eng_rows_h_[slot], (size_t) bn * kEngramGraftRowDim * sizeof(float),
+                            cudaMemcpyHostToDevice, st) != cudaSuccess ||
+            cudaMemcpyAsync(d_keep, eng_keep_h_[slot], (size_t) bn * sizeof(float), cudaMemcpyHostToDevice, st) !=
+                cudaSuccess ||
+            cudaEventRecord(eng_ev_[slot], st) != cudaSuccess) {
+            err = "prompt engram H2D copy failed";
+            return false;
+        }
+        bk::f32_to_bf16_bulk(d_rows, d_bf16, (int64_t) bn * kEngramGraftRowDim, st);
+        gemm_xb(m_.engram_kv(), kv_rows, kEngramGraftRowDim, d_bf16, bn, d_kv, kv_rows, false, st);
+        engram_graft_apply(d_kv, m_.engram_gate(), d_keep, bn, ea, streams + (size_t) r0 * kStreams * E, st,
+                           m_.engram_active_counter());
+    }
+    if (mb > 0 && cudaEventSynchronize(eng_ev_[(mb - 1) & 1]) != cudaSuccess) {
+        err = "prompt engram final sync failed";
+        return false;
+    }
+    return true;
 }
 
 void PromptPath::route(const float* x, int rows, const uint16_t* router, const float* bias, const bk::RouterArgs& ra,

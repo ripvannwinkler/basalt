@@ -4,6 +4,7 @@
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "models/mistral5/engram_graft.hpp"
 
 #include <cstdint>
 #include <map>
@@ -78,6 +79,7 @@ struct Pack {
     std::map<std::string, TensorRef> tensors;
     std::vector<ExpertLayer> experts;      ///< per MoE layer, the MTP block's last when it has one
     core::FileRange experts_range;
+    EngramGraftInfo engram;                ///< optional cross-tokenizer Engram graft (present == false for stock packs)
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);

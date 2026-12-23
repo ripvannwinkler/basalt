@@ -24,8 +24,8 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
-// A call's tokens and positions (pos0..) to the card.
-void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
+// A call's tokens and positions (pos0..) to the card (plus Engram graft rows when active).
+bool Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0, std::string& err, bool with_engram) {
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
     int32_t* io = io_h_ + (size_t) slot * 2 * w.R;
@@ -34,7 +34,44 @@ void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
         io[w.R + i] = (int32_t) (pos0 + i);
     }
     cudaMemcpyAsync(w.io, io, (size_t) 2 * w.R * 4, cudaMemcpyHostToDevice, stream_);
+    if (with_engram) {
+        if (EngramBridge* eb = m_.engram_bridge(); eb && eb->active()) {
+            BatchScratch& b = m_.batch();
+            float* hr = b.eng.solo_rows_h + (size_t) slot * w.R * kEngramGraftRowDim;
+            float* hk = b.eng.solo_keep_h + (size_t) slot * w.R;
+            const int64_t pref = std::min<int64_t>(pos0, (int64_t) hist_.size());
+            if (!eb->fetch_seq(hist_.data(), pref, tokens, rows, hr, hk, err)) return false;
+            cudaMemcpyAsync(b.eng.solo_rows_d, hr, (size_t) rows * kEngramGraftRowDim * sizeof(float),
+                            cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(b.eng.solo_keep_d, hk, (size_t) rows * sizeof(float), cudaMemcpyHostToDevice, stream_);
+        }
+    }
     cudaEventRecord(stage_ev_[slot], stream_);
+    return true;
+}
+
+void Session::apply_engram(Work& w, int rows) {
+    EngramBridge* eb = m_.engram_bridge();
+    if (!eb || !eb->active()) return;
+    if (w.prompt_rows(rows)) {
+        std::string err;
+        if (!prompt_->apply_engram(prompt_eng_prefix_, prompt_eng_prefix_len_, prompt_eng_toks_, prompt_eng_off_, rows,
+                                   w.streams, stream_, err))
+            throw std::runtime_error(err);
+        return;
+    }
+    const BatchScratch& b = m_.batch();
+    const bool batch = !segs_.empty();
+    const float* rows_d = batch ? b.eng.batch_rows_d : b.eng.solo_rows_d;
+    const float* keep_d = batch ? b.eng.batch_keep_d : b.eng.solo_keep_d;
+    float* kv_d = batch ? b.eng.batch_kv_d : b.eng.solo_kv_d;
+    const int64_t kv_rows = (int64_t) (kStreams + 1) * g_.n_embd;
+    bk::bf16_gemv_fp32_mmvf_multi(rows_d, kEngramGraftRowDim, m_.engram_kv(), kv_d, kv_rows, kEngramGraftRowDim, kv_rows,
+                                  rows, stream_);
+    EngramGraftArgs ea = eb->args();
+    ea.n_embd = g_.n_embd;
+    ea.rms_eps = g_.rms_eps;
+    engram_graft_apply(kv_d, m_.engram_gate(), keep_d, rows, ea, w.streams, stream_, m_.engram_active_counter());
 }
 
 bool Session::check(std::string& err) {
@@ -51,7 +88,7 @@ bool Session::check(std::string& err) {
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead) {
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
-    stage(w_, tokens, rows, pos0);
+    if (!stage(w_, tokens, rows, pos0, err)) return false;
     const int64_t keys = keys_of(pos0 + rows - 1);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
     bool ok = true;
@@ -458,6 +495,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     const size_t end = only_block < 0 ? blocks.size() : first + 1;
     for (size_t bi = first; bi < end; ++bi) {
         if (progress) progress(bi);
+        if (EngramBridge* eb = m_.engram_bridge(); eb && eb->active() && (int) bi == eb->insert_block()) {
+            if (pend.write) commit();
+            apply_engram(w, rows);
+        }
         const BlockWeights& b = blocks[bi];
         if (b.b.kind == Kind::Mlp) {
             ffn(b, b.up, b.down);

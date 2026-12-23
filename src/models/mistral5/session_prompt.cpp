@@ -81,7 +81,14 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 throw std::runtime_error("cannot enqueue prompt progress");
             drain.queued = true;
         };
-        if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, 0, pos0, progress);
+        if (S == 1) {
+            prompt_eng_prefix_ = hist_.data();
+            prompt_eng_prefix_len_ = std::min<int64_t>(pos0, (int64_t) hist_.size());
+            prompt_eng_toks_ = tokens;
+            prompt_eng_off_ = 0;
+            body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, 0, pos0, progress);
+            prompt_eng_toks_ = nullptr;
+        }
         bool stopped = false;
         for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
             progress(bi);
@@ -98,8 +105,13 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             for (int s = 0; s < S; ++s) {
                 prompt_->use(s);
                 prompt_->hold(s + 1 < S);
+                prompt_eng_prefix_ = hist_.data();
+                prompt_eng_prefix_len_ = std::min<int64_t>(pos0, (int64_t) hist_.size());
+                prompt_eng_toks_ = tokens;
+                prompt_eng_off_ = s * R;
                 body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, 0, at(s));
             }
+            prompt_eng_toks_ = nullptr;
         }
         prompt_->hold(false);
         if (stopped) {

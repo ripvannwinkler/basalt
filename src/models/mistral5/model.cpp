@@ -144,6 +144,12 @@ Mistral5Model::~Mistral5Model() {
         return;
     }
     if (stream_[0]) cudaStreamSynchronize(stream_[0]);
+    if (engram_bridge_ && engram_bridge_->stats_enabled() && engram_active_count_) {
+        unsigned long long cnt = 0;
+        if (cudaMemcpy(&cnt, engram_active_count_, sizeof(cnt), cudaMemcpyDeviceToHost) == cudaSuccess)
+            engram_bridge_->log_stats(cnt);
+    }
+    engram_bridge_.reset();
     batch_[0].reset();
     prompt_.reset();
     for (cudaEvent_t e : {fork_ev_[0], join_ev_[0]})
@@ -415,7 +421,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     fd_ = platform::open_fd_utf8(path);
     if (fd_ < 0) return fail("cannot open " + path);
     const int file = reads.file_fd(fd_);
-    if (tensor) return plan_tp2(req, reads, file);
+    if (tensor) {
+        if (pack_.engram.present) return fail("engram graft is not supported in --gpu-mode tensor (use single GPU or --gpu-mode peer)");
+        return plan_tp2(req, reads, file);
+    }
     const int64_t E = g.n_embd, V = g.n_vocab;
 
     // the token embedding: BF16 rows in mapped host memory, gathered by the card (in VRAM when host pinning fails)
@@ -438,6 +447,39 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         !(output_norm_[0] = small("output_norm", (uint64_t) E, reads, file, err)) ||
         !(readout_[0] = small("readout", kStreams, reads, file, err)))
         return fail(err);
+
+    if (pack_.engram.present) {
+        const EngramGraftInfo& eg = pack_.engram;
+        void* kv_p = device_buf(eg.kv_bytes);
+        void* gt_p = device_buf(eg.gate_bytes);
+        if (!kv_p || !gt_p) return fail("out of device memory for engram graft adapter");
+        core::LoadItem it_kv;
+        it_kv.file = file;
+        it_kv.off = eg.kv_offset;
+        it_kv.bytes = eg.kv_bytes;
+        it_kv.dev = kv_p;
+        it_kv.device = device_;
+        reads.add(it_kv);
+        core::LoadItem it_gt;
+        it_gt.file = file;
+        it_gt.off = eg.gate_offset;
+        it_gt.bytes = eg.gate_bytes;
+        it_gt.dev = gt_p;
+        it_gt.device = device_;
+        reads.add(it_gt);
+        engram_kv_ = static_cast<const uint16_t*>(kv_p);
+        engram_gate_ = static_cast<const float*>(gt_p);
+        weight_bytes_ += eg.kv_bytes + eg.gate_bytes;
+
+        engram_bridge_ = std::make_unique<EngramBridge>();
+        const uint64_t cache_rows = (uint64_t) std::max<int64_t>(0, req.ple_row_cache);
+        if (!engram_bridge_->open(pack_.file, eg, req.ple_io, cache_rows, reads, err)) return fail(err);
+        if (engram_bridge_->stats_enabled()) {
+            engram_active_count_ = static_cast<unsigned long long*>(device_buf(sizeof(unsigned long long)));
+            if (!engram_active_count_ || cudaMemset(engram_active_count_, 0, sizeof(unsigned long long)) != cudaSuccess)
+                return fail("out of device memory for engram graft stats counter");
+        }
+    }
 
     const GdpShape& gs = g.gdp;
     int n_gdp = 0, n_sdsa = 0;

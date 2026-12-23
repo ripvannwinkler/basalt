@@ -75,8 +75,8 @@ public:
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
-    // --draft-vocab: the MTP head's tokens; --diag-tensor-link: the tensor pair's link
-    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
+    // --draft-vocab: the MTP head's tokens; --diag-tensor-link: the tensor pair's link; --ple-row-cache: Engram graft cache
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
         if (row.id == model::Flag::draft_vocab) {
             draft_vocab_file() = value.text;
             return true;
@@ -85,10 +85,20 @@ public:
             tensor_link_mode() = value.text;
             return true;
         }
+        if (row.id == model::Flag::ple_row_cache) {
+            o.engram_cache_rows = value.number;
+            return true;
+        }
         return false;
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt mistral5")) return code;
+        if (o.ple_io != "direct" && o.ple_io != "ram") {
+            return 2;
+        }
+        if (o.engram_cache_rows < 0 || o.engram_cache_rows > UINT32_MAX) {
+            return 2;
+        }
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
         if (!o.spec_given) o.spec = 4;
         return std::nullopt;

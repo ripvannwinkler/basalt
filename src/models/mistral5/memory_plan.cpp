@@ -313,6 +313,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         return;
     }
     if (tensor) {
+        if (read.pack.engram.present) {
+            p.why = "mistral5: engram graft is not supported in --gpu-mode tensor";
+            return;
+        }
         plan_tensor(ask, read.pack, p);
         return;
     }
@@ -382,6 +386,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         }
     }
     if (const TensorRef* t = read.pack.find("token_embd")) p.host.pinned += t->bytes;
+    if (read.pack.engram.present) {
+        d.bytes += core::cuda_malloc_bytes(read.pack.engram.kv_bytes) + core::cuda_malloc_bytes(read.pack.engram.gate_bytes);
+        if (req.ple_io == "ram") p.host.pinned += read.pack.engram.rows * (uint64_t) read.pack.engram.row_bytes;
+    }
     if (!d.missing.empty()) {
         p.reason = "mistral5: " + d.missing + " is missing";
         return;

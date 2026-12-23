@@ -472,4 +472,23 @@ void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const fl
                      int rows, const GdpShape& s, float* out, void* stream, void* scratch = nullptr,
                      size_t scratch_bytes = 0);
 
+// ---- cross-model Engram graft (NemoSand) ------------------------------------------------------------------------------
+
+struct EngramGraftArgs {
+    int n_embd = 3072;
+    float rms_eps = 1e-5f;
+    float alpha = 0.80f;
+    float tau = 0.05f;
+    float stream_mask[kStreams] = {0.0f, 0.0f, 1.0f};
+};
+
+/// Applies a grafted Engram KV projection `kv` ([n_tokens][kStreams + 1][n_embd], FP32: keys[0..kStreams-1] then value)
+/// to the 3-stream residual `streams` ([n_tokens][kStreams][n_embd], FP32, updated in place) using signed-sqrt sigmoid
+/// gating with post-sigmoid threshold `max(0, gate - tau)`, post-sigmoid per-stream mask, per-token `keep` ([n_tokens]
+/// in {0, 1}; null treated as all 1), and scale `alpha`. Streams with `stream_mask[s] == 0` or `alpha == 0` are left
+/// bitwise untouched. If `active_count` is non-null, increments it once per (token, stream) with non-zero effective gate.
+void engram_graft_apply(const float* kv, const float* gate_w, const float* keep, int n_tokens,
+                        const EngramGraftArgs& a, float* streams, void* stream,
+                        unsigned long long* active_count = nullptr);
+
 }  // namespace basalt::models::mistral5

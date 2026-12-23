@@ -307,16 +307,31 @@ BatchScratch::~BatchScratch() {
     if (row_kv_h) cudaFreeHost(row_kv_h);
     if (gseg_h) cudaFreeHost(gseg_h);
     if (picks_h) cudaFreeHost(picks_h);
+    if (eng.solo_rows_h) cudaFreeHost(eng.solo_rows_h);
+    if (eng.solo_keep_h) cudaFreeHost(eng.solo_keep_h);
+    if (eng.batch_rows_h) cudaFreeHost(eng.batch_rows_h);
+    if (eng.batch_keep_h) cudaFreeHost(eng.batch_keep_h);
 }
 
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err,
-                bool need_lp, bool need_draft_screen, bool need_draft_logits) {
+                bool need_lp, bool need_draft_screen, bool need_draft_logits, bool has_engram) {
     b.shared.set_slots(slots);
     bool ok = true;
     const auto a = [&](size_t n) { return core::device_take(b.bufs, n, ok); };
     lay_work(b.solo, g, verify_rows, context, a, true);
     if (mtp) lay_drafts(b.draft, g, context, a, need_draft_screen, need_draft_logits);
     if (need_lp) b.lp = (float*) a(lp_floats(g, verify_rows) * 4);
+    if (ok && has_engram) {
+        const size_t kv_w = (size_t) (kStreams + 1) * (size_t) g.n_embd;
+        b.eng.solo_rows_d = (float*) a((size_t) verify_rows * kEngramGraftRowDim * sizeof(float));
+        b.eng.solo_keep_d = (float*) a((size_t) verify_rows * sizeof(float));
+        b.eng.solo_kv_d = (float*) a((size_t) verify_rows * kv_w * sizeof(float));
+        if (rows > 0) {
+            b.eng.batch_rows_d = (float*) a((size_t) rows * kEngramGraftRowDim * sizeof(float));
+            b.eng.batch_keep_d = (float*) a((size_t) rows * sizeof(float));
+            b.eng.batch_kv_d = (float*) a((size_t) rows * kv_w * sizeof(float));
+        }
+    }
     if (ok && rows > 0) {
         lay_work(b.w, g, rows, context, a, true);
         b.logits = (float*) a((size_t) rows * g.n_vocab * 4);
@@ -327,6 +342,23 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
         cudaGetLastError();
         err = "out of device memory for the sessions' shared scratch";
         return false;
+    }
+    if (has_engram) {
+        if (cudaHostAlloc((void**) &b.eng.solo_rows_h, (size_t) kStage * verify_rows * kEngramGraftRowDim * sizeof(float),
+                          cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc((void**) &b.eng.solo_keep_h, (size_t) kStage * verify_rows * sizeof(float),
+                          cudaHostAllocDefault) != cudaSuccess) {
+            err = "cannot pin the engram graft staging";
+            return false;
+        }
+        if (rows > 0 &&
+            (cudaHostAlloc((void**) &b.eng.batch_rows_h, (size_t) kStage * rows * kEngramGraftRowDim * sizeof(float),
+                           cudaHostAllocDefault) != cudaSuccess ||
+             cudaHostAlloc((void**) &b.eng.batch_keep_h, (size_t) kStage * rows * sizeof(float),
+                           cudaHostAllocDefault) != cudaSuccess)) {
+            err = "cannot pin the batch engram graft staging";
+            return false;
+        }
     }
     if (rows <= 0) return true;
     for (cudaEvent_t& e : b.stage_ev)
@@ -384,7 +416,8 @@ bool Mistral5Model::shared_init(std::string& err) {
     prompt_ = std::make_unique<PromptPath>(*this);
     if (!prompt_->init(err)) return false;
     batch_[0] = std::make_unique<BatchScratch>();
-    return batch_init(*batch_[0], geo(), batch_rows_, verify_rows_, ctx_, slots_, mtp_, err);
+    return batch_init(*batch_[0], geo(), batch_rows_, verify_rows_, ctx_, slots_, mtp_, err, true, true, true,
+                      engram_bridge_ != nullptr);
 }
 
 Session::~Session() {

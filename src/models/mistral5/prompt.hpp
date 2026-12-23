@@ -136,6 +136,9 @@ public:
     /// Pack paired-head SDSA indexer key and query panels into dead w_->go scratch (zero extra VRAM).
     bool prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
                             uint32_t*& k_panels, float*& q_panels, cudaStream_t st);
+    /// Apply grafted Engram injection to a prompt chunk's streams (micro-batched into dead w_->proj scratch, 0 extra VRAM).
+    bool apply_engram(const int32_t* prefix, int64_t prefix_len, const int32_t* pass_tokens, int pass_offset,
+                      int chunk_rows, float* streams, cudaStream_t st, std::string& err);
 
 private:
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
@@ -211,6 +214,10 @@ private:
     bool batch_ok_[3] = {true, true, true};          // [0 out to the bounce, 1 in to the staging, 2 card to card] the runtime took a batched copy
     std::vector<char> direct_;                       // [second card] its experts go card to card: each card reaches the other
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
+    static constexpr int kEngMicro = 256;
+    float* eng_rows_h_[2] = {};
+    float* eng_keep_h_[2] = {};
+    cudaEvent_t eng_ev_[2] = {};
 };
 
 }  // namespace basalt::models::mistral5

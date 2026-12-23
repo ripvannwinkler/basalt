@@ -29,7 +29,7 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
     for (int r0 = 0; r0 < rows; r0 += w.R) {
         const int n = std::min(w.R, rows - r0);
         if (chunk) prompt_->stage(next + r0, n, pos0 + r0, stream_);
-        else stage(w, next + r0, n, pos0 + r0);
+        else if (!stage(w, next + r0, n, pos0 + r0, err, false)) return false;
         embed_rows(m_.embedding(), w.io, n, E, w.xr, stream_);
         mtp_concat(w.xr, h + (size_t) r0 * E, mt.enorm, mt.hnorm, g_.rms_eps, n, E, w.proj, stream_);   // proj: 2 E a row and more
         mx8(w, mt.eh, w.proj, n, w.xf);
