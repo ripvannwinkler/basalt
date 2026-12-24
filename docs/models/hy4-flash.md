@@ -123,21 +123,24 @@ refused with the modes it runs.
 
 ## Drafting
 
-On when the pack has the DFly2 drafter. One block pass drafts up to 5 tokens and states each one's chance of acceptance, and the
-draft policy picks the window by expected tokens per millisecond, as for DeepSeek
+On when the pack has a drafter: DFly2 (Hy4-flash, block 6: the anchor and up to 5 masks) or DFly2.1 (Hy4.1-flash, block 8,
+sample_from_anchor: the anchor row drafts too, so up to 7 drafts in 7 rows). One block pass states each draft's chance of
+acceptance, and the draft policy picks the window by expected tokens per millisecond, as for DeepSeek
 (`include/basalt/spec/draft_policy.hpp`). The heads run one draft at a time, each draft's chance before its pass over the
-vocabulary's rows, and stop at the first draft no window could hold. `--spec N` caps the window (default 6: the last accepted
-token plus the whole block); `--spec 0` turns it off.
+vocabulary's rows, and stop at the first draft no window could hold. `--spec N` caps the window (default 6 or 8, the pack's
+block: the last accepted token plus the whole block); `--spec 0` turns it off.
 
 The drafter is five dense MLA layers that read target layers 25, 29, 33, 37 and 41: each attends the positions that target layer's
 indexer selected, in that layer's cache, so its cost does not grow with the context. It keeps no cache of its own, and
 the target checks every draft: output is plain decoding's ([precision](../precision/hy4-flash.md#drafting)). Its projections
-are rounded as they load, the attention's gate and output and the MLP to Q4_0 and the rest to Q8_0. Its drafts pick from the
-target's own Q8_0 head through a 2-bit copy of every row (116 MB): the rows near the copy's best are scored exactly, as the
-target scores them. It works with either `--kv`. The start line:
+are rounded as they load, the attention's gate and output and the MLP to Q4_0 and the rest to Q8_0. DFly2's drafts pick from
+and the target's own Q8_0 head through a 2-bit copy of every row (116 MB): the rows near the copy's best are scored exactly, as
+the target scores them. DFly2.1 adds the logit correction instead of the hidden correction (a rank-128 low-projection added
+to the full head's logits, scaled per draft slot, then the argmax) and the fused input joins rows 1 and 2 (fuse012 gates gate1
+and gate2); the confidence head reads `[h, low]`. It works with either `--kv`. The start line:
 
 ```
-basalt hy4flash: drafter: 5 layers reading target layers 25..41, 0.66 GiB on the GPU (Q8_0 and Q4_0 projections)
+basalt hy4flash: drafter (DFly2, block 6): 5 layers reading target layers 25..41, 0.66 GiB on the GPU (Q8_0 and Q4_0 projections)
 ```
 
 ## Parallel slots

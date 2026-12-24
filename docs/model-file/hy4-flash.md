@@ -1,5 +1,28 @@
 # Hy4-flash packs
 
+## Hy4.1-flash NVFP4 pack
+
+The same recipe on Tencent's Hy4.1-flash (`tencent/Hy4.1-flash`, 132 shards, Tencent Hy License 1.0): the checkpoint converted
+to a BF16 GGUF by llama.cpp's `convert_hf_to_gguf.py --outtype bf16`, the vision projector (`mmproj-Hy4.1-flash-BF16.gguf`,
+from Xylolabs/Hy4.1-flash-GGUF), and the DFly2.1 drafter, the checkpoint's `model.dfly_layers.*` tensors (its last shard,
+`model-00132-of-00132.safetensors`, 91 BF16 tensors, 1.70 GB).
+
+```sh
+python3 tools/convert/convert.py --gguf Hy4.1-flash-BF16.gguf --nvfp4 --hf-dir tencent-Hy4.1-flash \
+    --mmproj mmproj-Hy4.1-flash-BF16.gguf --dfly tencent-Hy4.1-flash/model-00132-of-00132.safetensors \
+    --out Hy4.1-flash-NVFP4.basalt --name "Hy4.1-flash NVFP4"
+python3 tools/convert/convert.py --verify Hy4.1-flash-NVFP4.basalt --gguf Hy4.1-flash-BF16.gguf
+```
+
+The backbone is identical to Hy4-flash's; the drafter is DFly2.1: `meta.dfly2` records `block_size` 8,
+`mtp_fusion` `fuse012` (mtp_fusion.gate1 and gate2), `sample_from_anchor`, `enable_hidden_correction` false,
+`enable_logit_correction` true with `logit_correction_rank` 128, `logit_correction_intermediate_size` 3072 and
+`logit_correction_num_slots` 7, `enable_confidence_head` true and `confidence_head_with_lc` true (the head reads
+`[h, low]`). The engine's loader rounds the logit correction's gate/up/down/out projections to Q8_0 like the other draft
+projections, widens the norms, gates, slot scales and the confidence head to FP32, and needs no 2-bit head screen (the
+corrected logits are read in full and argmaxed). A pack without the logit correction (DFly2's meta, no `enable_logit_correction`
+key) still loads with the old defaults.
+
 ## Hy4-flash NVFP4 pack
 
 The NVFP4 pack (`Hy4-flash-NVFP4.basalt`) comes from Tencent's

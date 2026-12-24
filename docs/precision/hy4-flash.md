@@ -26,6 +26,7 @@ deterministic and runs once in the converter; `convert.py --verify` repeats it a
 | Engram table | E4M3 codes, no scale | each BF16 value to the nearest code, ties to even; few of the values are E4M3 already (9% exact, 2.7% RMS error) |
 | Vision encoder and projector | BF16 (convolutions and position table F32) | as stored |
 | DFly2 drafter | BF16 in the file; projections rounded as they load, the attention's gate and output and the MLP to Q4_0 and the rest to Q8_0 (ggml's reference roundings; `kv_b` stays BF16), vectors widened to FP32; the drafts pick from the target's Q8_0 head through a 2-bit copy of its rows, the rows near the copy's best scored exactly | drafting only: cannot change output |
+| DFly2.1 drafter (Hy4.1-flash) | the same layers and roundings, with the logit correction's gate/up/down/out projections Q8_0 and its norms, slot scales, mtp_fusion gates (gate1, gate2) and confidence head FP32; the drafts argmax the full corrected logits (the target's Q8_0 head plus the correction), no 2-bit screen | drafting only: cannot change output |
 
 The routed experts' weight RMS error is 0.081 in NVFP4 (the Q4_K_M test pack: 0.071 gate and up, 0.077 Q4_K down, 0.018 Q6_K
 down on 19 layers).

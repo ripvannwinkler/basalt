@@ -6,6 +6,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <cfloat>
 #include <stdexcept>
 
 namespace basalt::models::hy4flash {
@@ -120,6 +121,36 @@ __global__ void gate_add_kernel(const float* __restrict__ base, const float* __r
     if (i < n) out[i] = base[i] + gate[i] * fused[i];
 }
 
+__global__ void scale_kernel(float* __restrict__ x, float scale, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] *= scale;
+}
+
+// One block: every thread's stride-max, then a shared-memory reduction keeping the lower index on a tie.
+__global__ void __launch_bounds__(256) argmax_kernel(const float* __restrict__ x, int n, int32_t* __restrict__ out) {
+    __shared__ float bv[256];
+    __shared__ int32_t bi[256];
+    const int t = threadIdx.x;
+    float best = -FLT_MAX;
+    int32_t where = 0;
+    for (int i = t; i < n; i += blockDim.x) {
+        const float v = x[i];
+        if (v > best || (v == best && i < where)) { best = v; where = i; }
+    }
+    bv[t] = best;
+    bi[t] = where;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (t < s) {
+            const float v = bv[t + s];
+            const int32_t i = bi[t + s];
+            if (v > bv[t] || (v == bv[t] && i < bi[t])) { bv[t] = v; bi[t] = i; }
+        }
+        __syncthreads();
+    }
+    if (t == 0) *out = bi[0];
+}
+
 }  // namespace
 
 void dfly_absorb_k(const uint16_t* kvb, const float* q, int q_stride, int q_head, int rows, int heads, float* q_abs, void* stream) {
@@ -148,6 +179,18 @@ void dfly_gather_rows_fp8(const uint8_t* cache, const int32_t* cells, int n, uin
 
 void dfly_gate_add(const float* base, const float* fused, const float* gate, int n, float* out, void* stream) {
     gate_add_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(base, fused, gate, n, out);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void dfly_scale(float* x, float scale, int n, void* stream) {
+    if (n < 1) return;
+    scale_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(x, scale, n);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void dfly_argmax(const float* x, int n, int32_t* out, void* stream) {
+    if (n < 1) throw std::invalid_argument("dfly_argmax: n");
+    argmax_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(x, n, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

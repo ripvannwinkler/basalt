@@ -105,6 +105,9 @@ static int check_pack(const std::string& pack_path, const std::string& dfly_path
             if (s.q8) {
                 want.resize(s.bytes());
                 basalt::core::quantize_bf16_q8_0((const uint16_t*) raw.data(), n, want.data());
+            } else if (s.q4) {
+                want.resize(s.bytes());
+                basalt::core::quantize_bf16_q4_0((const uint16_t*) raw.data(), n, want.data());
             }
             std::vector<uint8_t> got(want.size());
             basalt::core::device_copy(got.data(), w->slot(s.name), got.size(), cudaMemcpyDeviceToHost);
@@ -112,7 +115,7 @@ static int check_pack(const std::string& pack_path, const std::string& dfly_path
         }
         if (diff) { std::printf("MISMATCH %s: %zu of %zu differ\n", s.name.c_str(), diff, n); ++bad; }
     }
-    std::printf("%s: %d of 87 tensors differ from %s\n", pack_path.c_str(), bad, dfly_path.c_str());
+    std::printf("%s: %d of %zu tensors differ from %s\n", pack_path.c_str(), bad, dfly_specs(w->dims).size(), dfly_path.c_str());
     return bad ? 1 : 0;
 }
 

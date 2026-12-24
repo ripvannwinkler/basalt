@@ -73,6 +73,30 @@ const std::vector<Real>& real_head() {
     return v;
 }
 
+// tencent/Hy4.1-flash, model.dfly_layers.* of the last shard: DFly2.1's heads (no hidden correction; logit correction,
+// fuse012 gates, confidence over [h, low])
+const std::vector<Real>& real_head_21() {
+    static const std::vector<Real> v = {
+        {"confidence_head.proj.bias", {1}},
+        {"confidence_head.proj.weight", {1, 3200}},
+        {"final_norm.weight", {3072}},
+        {"logit_correction.down_proj.weight", {128, 3072}},
+        {"logit_correction.embed_norm.weight", {3072}},
+        {"logit_correction.gate_proj.weight", {3072, 6144}},
+        {"logit_correction.hidden_norm.weight", {3072}},
+        {"logit_correction.out_proj.weight", {120832, 128}},
+        {"logit_correction.slot_scale", {7}},
+        {"logit_correction.up_proj.weight", {3072, 6144}},
+        {"mtp_fusion.eh_proj.weight", {3072, 6144}},
+        {"mtp_fusion.enorm.weight", {3072}},
+        {"mtp_fusion.gate", {3072}},
+        {"mtp_fusion.gate1", {3072}},
+        {"mtp_fusion.gate2", {3072}},
+        {"mtp_fusion.hnorm.weight", {3072}},
+    };
+    return v;
+}
+
 std::map<std::string, DflyTensor> real_tensors(int layers) {
     std::map<std::string, DflyTensor> m;
     auto add = [&](const std::string& n, const std::vector<uint64_t>& s) {
@@ -83,6 +107,19 @@ std::map<std::string, DflyTensor> real_tensors(int layers) {
     for (int i = 0; i < layers; ++i)
         for (const Real& r : real_layer0()) add(std::to_string(i) + "." + r.name, r.shape);
     for (const Real& r : real_head()) add(r.name, r.shape);
+    return m;
+}
+
+std::map<std::string, DflyTensor> real_tensors_21(int layers) {
+    std::map<std::string, DflyTensor> m;
+    auto add = [&](const std::string& n, const std::vector<uint64_t>& s) {
+        uint64_t e = 1;
+        for (uint64_t d : s) e *= d;
+        m[n] = {0, e * 2, s};
+    };
+    for (int i = 0; i < layers; ++i)
+        for (const Real& r : real_layer0()) add(std::to_string(i) + "." + r.name, r.shape);
+    for (const Real& r : real_head_21()) add(r.name, r.shape);
     return m;
 }
 
@@ -146,6 +183,58 @@ void test_pack_record() {
     CHECK(!parse(s, p, err));
     s = meta_text(tensors);
     s.replace(s.find("\"dtype\":\"BF16\""), 14, "\"dtype\":\"F32\"");
+    CHECK(!parse(s, p, err));
+}
+
+void test_pack_record_dfly21() {
+    const std::string extra =
+        "\"block_size\":8,\"mtp_fusion\":\"fuse012\",\"sample_from_anchor\":true,\"enable_hidden_correction\":false,"
+        "\"enable_logit_correction\":true,\"logit_correction_rank\":128,\"logit_correction_intermediate_size\":3072,"
+        "\"logit_correction_num_slots\":7,\"enable_confidence_head\":true,\"confidence_head_with_lc\":true,";
+    const auto tensors = real_tensors_21(5);
+    DflyPack p;
+    std::string err;
+    CHECK(parse(meta_text(tensors, extra), p, err, 4096));
+    CHECK(p.present);
+    CHECK(p.dims.block == 8 && p.dims.sample_from_anchor && p.dims.fuse012 && !p.dims.hidden_correction && p.dims.logit_correction &&
+          p.dims.conf_with_lc);
+    CHECK(p.tensors.size() == 91);   // the DFly2.1 checkpoint's count: 5 x 15 + 16
+    CHECK(dfly_check_shapes(p.tensors, p.dims, err));
+    CHECK(p.dims.E == 3072 && p.dims.q_lora == 1024 && p.dims.heads == 32 && p.dims.ffn == 9216 && p.dims.hc_ffn == 0);
+    CHECK(p.dims.lc_rank == 128 && p.dims.lc_ffn == 3072 && p.dims.lc_slots == 7 && p.dims.vocab == 120832);
+    CHECK(p.dims.kv_layers == (std::vector<int>{25, 29, 33, 37, 41}));
+    CHECK(dfly_specs(p.dims).size() == 91);
+    uint64_t bytes = 0;
+    for (const DflySpec& s : dfly_specs(p.dims)) bytes += s.elems() * 2;
+    CHECK(bytes > 1'700'000'000ull && bytes < 1'710'000'000ull);   // the model card's 0.85B parameters in BF16
+    CHECK(dfly_max_drafts(p.dims) == 7);
+
+    // DFly2 still parses with its defaults and its 87 tensors
+    DflyPack old;
+    CHECK(parse(meta_text(real_tensors(5)), old, err) && dfly_check_shapes(old.tensors, old.dims, err));
+    CHECK(old.dims.block == 6 && !old.dims.sample_from_anchor && !old.dims.fuse012 && old.dims.hidden_correction &&
+          !old.dims.logit_correction && !old.dims.conf_with_lc && old.dims.hc_ffn == 3072);
+    CHECK(old.tensors.size() == 87 && dfly_specs(old.dims).size() == 87 && dfly_max_drafts(old.dims) == 5);
+
+    // refuse: a fuse012 gate missing, a logit correction tensor missing, a record that disagrees with the tensors, a
+    // confidence head over [h, low] without the logit correction
+    auto bad = tensors;
+    bad.erase("mtp_fusion.gate1");
+    CHECK(parse(meta_text(bad, extra), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
+    bad = tensors;
+    bad.erase("logit_correction.out_proj.weight");
+    CHECK(parse(meta_text(bad, extra), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
+    std::string s = meta_text(tensors, extra);
+    s.replace(s.find("\"logit_correction_rank\":128"), 26, "\"logit_correction_rank\":64");
+    CHECK(parse(s, p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
+    s = meta_text(tensors, extra);
+    s.replace(s.find("\"enable_logit_correction\":true"), 31, "\"enable_logit_correction\":false");
+    CHECK(!parse(s, p, err));   // confidence_head_with_lc without the logit correction
+    s = meta_text(tensors, extra);
+    s.replace(s.find("\"block_size\":8"), 14, "\"block_size\":9");
+    CHECK(!parse(s, p, err));
+    s = meta_text(tensors, extra);
+    s.replace(s.find("\"mtp_fusion\":\"fuse012\""), 23, "\"mtp_fusion\":\"fuse1\"");
     CHECK(!parse(s, p, err));
 }
 
@@ -413,6 +502,7 @@ void test_engram_bounds() {
 
 int main() {
     test_pack_record();
+    test_pack_record_dfly21();
     test_engram_bounds();
     test_source_row();
     test_draft_loop();

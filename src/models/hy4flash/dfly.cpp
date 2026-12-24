@@ -1,4 +1,4 @@
-// src/models/hy4flash/dfly.cpp - the DFly2 drafter on the device: weights, the tap, and the block pass (dfly.hpp).
+// src/models/hy4flash/dfly.cpp - the DFly2/DFly2.1 drafter on the device: weights, the tap, and the block pass (dfly.hpp).
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/on_device.hpp"
 #include "models/hy4flash/dfly.hpp"
@@ -38,16 +38,18 @@ DflyWeights::~DflyWeights() {
 bool DflyWeights::allocate(const DflyDims& d, std::string& err) {
     cudaGetDevice(&device_);
     dims = d;
-    if (!bk::q80_screen_supported(d.E)) {
-        err = "no draft head screen for a width of " + std::to_string(d.E);
-        return false;
+    if (!d.logit_correction) {   // DFly2 picks through the head's 2-bit screen; DFly2.1 reads the full corrected logits
+        if (!bk::q80_screen_supported(d.E)) {
+            err = "no draft head screen for a width of " + std::to_string(d.E);
+            return false;
+        }
+        const size_t screen = bk::q80_screen_bytes(d.E, d.vocab);
+        if (cudaMalloc(&head_screen, screen) != cudaSuccess) {
+            err = "out of device memory for the drafter's head screen";
+            return false;
+        }
+        bytes_ += screen;
     }
-    const size_t screen = bk::q80_screen_bytes(d.E, d.vocab);
-    if (cudaMalloc(&head_screen, screen) != cudaSuccess) {
-        err = "out of device memory for the drafter's head screen";
-        return false;
-    }
-    bytes_ += screen;
     for (const DflySpec& s : dfly_specs(d)) {
         if ((s.q8 || s.q4) && (s.shape.size() != 2 || s.shape[1] % 32 != 0)) {
             err = "the drafter's " + s.name + " rows are not whole blocks of 32";
@@ -87,14 +89,23 @@ bool DflyWeights::allocate(const DflyDims& d, std::string& err) {
         layer.push_back(l);
     }
     eh_proj = q("mtp_fusion.eh_proj.weight");
-    hc_gate = q("hidden_correction.gate_proj.weight");
-    hc_up = q("hidden_correction.up_proj.weight");
-    hc_down = q("hidden_correction.down_proj.weight");
     enorm = f("mtp_fusion.enorm.weight");
     hnorm = f("mtp_fusion.hnorm.weight");
     fuse_gate = f("mtp_fusion.gate");
-    hc_hidden_norm = f("hidden_correction.hidden_norm.weight");
-    hc_embed_norm = f("hidden_correction.embed_norm.weight");
+    fuse_gate1 = d.fuse012 ? f("mtp_fusion.gate1") : nullptr;
+    fuse_gate2 = d.fuse012 ? f("mtp_fusion.gate2") : nullptr;
+    hc_gate = d.hidden_correction ? q("hidden_correction.gate_proj.weight") : nullptr;
+    hc_up = d.hidden_correction ? q("hidden_correction.up_proj.weight") : nullptr;
+    hc_down = d.hidden_correction ? q("hidden_correction.down_proj.weight") : nullptr;
+    hc_hidden_norm = d.hidden_correction ? f("hidden_correction.hidden_norm.weight") : nullptr;
+    hc_embed_norm = d.hidden_correction ? f("hidden_correction.embed_norm.weight") : nullptr;
+    lc_gate = d.logit_correction ? q("logit_correction.gate_proj.weight") : nullptr;
+    lc_up = d.logit_correction ? q("logit_correction.up_proj.weight") : nullptr;
+    lc_down = d.logit_correction ? q("logit_correction.down_proj.weight") : nullptr;
+    lc_out = d.logit_correction ? q("logit_correction.out_proj.weight") : nullptr;
+    lc_hidden_norm = d.logit_correction ? f("logit_correction.hidden_norm.weight") : nullptr;
+    lc_embed_norm = d.logit_correction ? f("logit_correction.embed_norm.weight") : nullptr;
+    lc_slot_scale = d.logit_correction ? f("logit_correction.slot_scale") : nullptr;
     final_norm = f("final_norm.weight");
     conf_w = f("confidence_head.proj.weight");
     conf_b = f("confidence_head.proj.bias");
@@ -107,6 +118,7 @@ void* DflyWeights::slot(const std::string& name) const {
 }
 
 bool DflyWeights::pack_screen(void* stream, std::string& err) {
+    if (dims.logit_correction) return true;   // no screen: the DFly2.1 head reads the full corrected logits
     const core::OnDevice on(device_);
     if (!head_q8 || !head_screen) {
         err = "the drafter has no head to screen";
@@ -129,12 +141,13 @@ model::Result dfly_plan(const Pack& pack, core::LoadPlan& reads, int file, int d
     const Geometry& g = pack.geo;
     DflyPack dp;
     std::string err;
-    if (!parse_dfly_meta(*meta, sec->offset, dp, err) || !dfly_check_shapes(dp.tensors, dp.dims, err))
-        return {model::Status::Error, "hy4flash: " + err};
+    if (!parse_dfly_meta(*meta, sec->offset, dp, err)) return {model::Status::Error, "hy4flash: " + err};
+    dp.dims.vocab = g.n_vocab;
+    if (!dfly_check_shapes(dp.tensors, dp.dims, err)) return {model::Status::Error, "hy4flash: " + err};
     DflyDims& d = dp.dims;
-    d.vocab = g.n_vocab;
     d.rms_eps = g.rms_eps;
     d.rope_base = g.rope_base;
+    if (dfly_max_drafts(d) < 1) return {model::Status::Error, "hy4flash: the drafter's block or logit correction slots leave no drafts"};
     if (d.E != g.n_embd || d.mask_id >= g.n_vocab || d.topk != g.idx_top_k)
         return {model::Status::Error, "hy4flash: the drafter's width, mask token or selection width are not the target's"};
     for (int i = 0; i < d.layers; ++i) {
@@ -160,8 +173,9 @@ model::Result dfly_plan(const Pack& pack, core::LoadPlan& reads, int file, int d
         it.conv = s.f32 ? core::Conv::Bf16ToF32 : s.q4 ? core::Conv::Bf16ToQ4_0 : s.q8 ? core::Conv::Bf16ToQ8_0 : core::Conv::Copy;
         reads.add(it);
     }
-    basalt::log::info("basalt hy4flash", "drafter: %d layers reading target layers %d..%d, %.2f GiB on the GPU (Q8_0 and Q4_0 projections)", d.layers,
-                      d.kv_layers.front(), d.kv_layers.back(), (double) w->bytes() / (double) (1ull << 30));
+    basalt::log::info("basalt hy4flash", "drafter (%s, block %d): %d layers reading target layers %d..%d, %.2f GiB on the GPU (Q8_0 and Q4_0 projections)",
+                      d.logit_correction ? "DFly2.1" : "DFly2", d.block, d.layers, d.kv_layers.front(), d.kv_layers.back(),
+                      (double) w->bytes() / (double) (1ull << 30));
     out = std::move(w);
     return {};
 }
@@ -200,9 +214,9 @@ bool dfly_weight_bytes(const Pack& pack, uint64_t& bytes, std::string& err) {
     DflyPack dp;
     if (!parse_dfly_meta(*meta, sec->offset, dp, err)) return false;
     DflyDims d = dp.dims;
-    if (!dfly_check_shapes(dp.tensors, d, err)) return false;   // the widths come from the tensors: without them every spec would count 0
     d.vocab = pack.geo.n_vocab;
-    bytes = bk::q80_screen_bytes(d.E, d.vocab);
+    if (!dfly_check_shapes(dp.tensors, d, err)) return false;   // the widths come from the tensors: without them every spec would count 0
+    bytes = d.logit_correction ? 0 : bk::q80_screen_bytes(d.E, d.vocab);
     for (const DflySpec& s : dfly_specs(d)) {
         if ((s.q8 || s.q4) && (s.shape.size() != 2 || s.shape[1] % 32 != 0)) {
             err = "the drafter's " + s.name + " rows are not whole blocks of 32";
@@ -280,12 +294,15 @@ struct DflyRunner::Impl {
     void* attw = nullptr;                           ///< the attention's workspace (zeroed once)
     float *cat = nullptr, *fused = nullptr, *emb0 = nullptr, *pe = nullptr, *hg = nullptr, *hu = nullptr, *hh = nullptr,
           *hd = nullptr, *hcout = nullptr, *craw = nullptr;
+    float *logits = nullptr, *delta = nullptr;   ///< DFly2.1: the full head's logits and the logit correction's addition, vocab floats
+    float *lc_cat = nullptr, *lc_g = nullptr, *lc_u = nullptr, *lc_hh = nullptr, *lc_low = nullptr, *conf_in = nullptr;   ///< the logit correction's scratch
     void* screen = nullptr;   ///< the head screen's scratch
     int32_t* pick = nullptr;
     float *h_emb = nullptr, *h_pe = nullptr, *h_conf = nullptr;
     int32_t* h_tok = nullptr;
     std::vector<float> mask;
     float bias = 0.f;          ///< the confidence head's bias
+    float slot_scale[kDflyMaxDrafts] = {};   ///< DFly2.1: the logit correction's per-slot scales (host copy)
     bool ready = false;        ///< the mask row and the bias are read (at the first block: a session is made before the weights are placed)
     int n = 0;                 ///< drafts of the block begin() enqueued
     int32_t anchor = 0;
@@ -319,13 +336,13 @@ struct DflyRunner::Impl {
     // y[r] = W x[r] for `rows` (at most a block's) packed rows, W [n_out][n_in] in Q8_0 (or Q4_0 with q4): the rows in q8_1,
     // then MMVQ
     void mm(const void* wt, const float* x, int ldx, float* y, int ldy, int n_in, int n_out, int rows, void* st, bool q4 = false) {
-        if (ldx != n_in || ldy != n_out || rows > kDflyBlock) throw std::logic_error("dfly: a projection's rows are not packed");
+        if (ldx != n_in || ldy != n_out || rows > kDflyMaxRows) throw std::logic_error("dfly: a projection's rows are not packed");
         bk::native_quantize_q8_1(x, act_q8, n_in, rows, st);
         mmq(wt, act_q8, y, n_in, n_out, rows, st, q4);
     }
     // the MMVQ alone, over rows already in q8_1
     void mmq(const void* wt, const void* xq, float* y, int n_in, int n_out, int rows, void* st, bool q4 = false) {
-        if (rows > kDflyBlock) throw std::logic_error("dfly: a projection's rows are not packed");
+        if (rows > kDflyMaxRows) throw std::logic_error("dfly: a projection's rows are not packed");
         bk::native_mmvq(q4 ? 2 : 8, wt, xq, y, n_in, n_out, rows, st);   // GGUF type ids: Q4_0, Q8_0
     }
     void* act_q8 = nullptr;   // a projection's input rows in q8_1
@@ -345,7 +362,7 @@ std::unique_ptr<DflyRunner> DflyRunner::create(const Env& env, std::string& err)
     p.w = env.w;
     p.d = env.w->dims;
     const DflyDims& d = p.d;
-    const size_t R = kDflyBlock, E = (size_t) d.E, H = (size_t) d.heads;
+    const size_t R = kDflyMaxRows, E = (size_t) d.E, H = (size_t) d.heads;
     bool ok = true;
     p.X = p.dev(R * E, ok); p.X1 = p.dev(R * E, ok); p.xn = p.dev(R * E, ok); p.o = p.dev(R * E, ok); p.o2 = p.dev(R * E, ok);
     p.mlp = p.dev(R * E, ok); p.z = p.dev(R * E, ok);
@@ -353,19 +370,25 @@ std::unique_ptr<DflyRunner> DflyRunner::create(const Env& env, std::string& err)
     p.qabs = p.dev(R * H * kDflyRank, ok); p.qcur = p.dev(R * H * kDflyRowWidth, ok); p.olat = p.dev(R * H * kDflyRank, ok);
     p.vout = p.dev(R * H * kDflyV, ok); p.gate = p.dev(R * H * kDflyV, ok);
     p.g = p.dev(R * d.ffn, ok); p.u = p.dev(R * d.ffn, ok); p.h = p.dev(R * d.ffn, ok);
-    p.ctx = (uint16_t*) p.dev((size_t) (env.sel_cap + kDflyBlock) * kDflyRowWidth / 2 + 1, ok);
-    if (env.fp8) p.blk8 = (uint8_t*) p.dev((size_t) kDflyBlock * kFp8RowBytes / 4, ok);
+    p.ctx = (uint16_t*) p.dev((size_t) (env.sel_cap + kDflyMaxRows) * kDflyRowWidth / 2 + 1, ok);
+    if (env.fp8) p.blk8 = (uint8_t*) p.dev((size_t) kDflyMaxRows * kFp8RowBytes / 4, ok);
     p.meta_d = (int32_t*) p.dev(kDflyMaxLayers * 16, ok);
-    const size_t attw = mla_attend_work_bytes((int) H, env.sel_cap + kDflyBlock, kDflyBlock);
+    const size_t attw = mla_attend_work_bytes((int) H, env.sel_cap + kDflyMaxRows, kDflyMaxRows);
     p.attw = p.dev((attw + 3) / 4, ok);
     if (ok) cudaMemset(p.attw, 0, attw);
     p.cat = p.dev(2 * E, ok); p.fused = p.dev(E, ok); p.emb0 = p.dev(E, ok); p.pe = p.dev(E, ok);
     p.hg = p.dev(d.hc_ffn, ok); p.hu = p.dev(d.hc_ffn, ok); p.hh = p.dev(d.hc_ffn, ok); p.hd = p.dev(E, ok); p.hcout = p.dev(E, ok);
     p.craw = p.dev(1, ok);
+    if (d.logit_correction) {
+        p.logits = p.dev((size_t) d.vocab, ok); p.delta = p.dev((size_t) d.vocab, ok);
+        p.lc_cat = p.dev(2 * E, ok); p.lc_low = p.dev((size_t) d.lc_rank, ok);
+        p.lc_g = p.dev((size_t) d.lc_ffn, ok); p.lc_u = p.dev((size_t) d.lc_ffn, ok); p.lc_hh = p.dev((size_t) d.lc_ffn, ok);
+        p.conf_in = p.dev(E + (size_t) d.lc_rank, ok);
+    }
     p.screen = p.dev(bk::q80_screen_scratch_bytes(d.vocab) / 4 + 1, ok);
-    const int widest_in = std::max({2 * d.E, d.q_lora, d.heads * (int) kDflyV, d.ffn, d.hc_ffn});
-    p.act_q8 = p.dev(bk::native_q8_1_bytes(widest_in, kDflyBlock) / 4 + 1, ok);
-    p.in_q8 = p.dev(bk::native_q8_1_bytes(widest_in, kDflyBlock) / 4 + 1, ok);
+    const int widest_in = std::max({2 * d.E, d.q_lora, d.heads * (int) kDflyV, d.ffn, d.hc_ffn, d.lc_ffn, d.lc_rank});
+    p.act_q8 = p.dev(bk::native_q8_1_bytes(widest_in, kDflyMaxRows) / 4 + 1, ok);
+    p.in_q8 = p.dev(bk::native_q8_1_bytes(widest_in, kDflyMaxRows) / 4 + 1, ok);
     p.pick = (int32_t*) p.dev(1, ok);
     p.h_emb = p.host(R * E, ok); p.h_pe = p.host(E, ok); p.h_conf = p.host(1, ok);
     p.h_tok = (int32_t*) p.host(1, ok);
@@ -386,19 +409,21 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
     const core::OnDevice on(p.device);
     const DflyDims& d = p.d;
     const DflyWeights& w = *p.w;
-    if (n < 1 || n > kDflyDrafts || row < 0) {
+    if (n < 1 || n > dfly_max_drafts(d) || row < 0) {
         err = "dfly: a block of " + std::to_string(n) + " drafts";
         return false;
     }
     cudaStream_t st = (cudaStream_t) stream;
     if (p.pending) cudaStreamSynchronize(st);   // the host rows the last block copied from are free again
-    const int R = n + 1, E = d.E, H = d.heads;
+    const int R = d.sample_from_anchor ? n : n + 1, E = d.E, H = d.heads;
     if (!p.ready) {   // a session is made before the load places the embedding and the weights: these are read now
         if (!p.env.embed || !p.env.embed(d.mask_id, p.mask.data())) {
             err = "no embedding row for the drafter's mask token";
             return false;
         }
         basalt::core::device_copy(&p.bias, w.conf_b, 4, cudaMemcpyDeviceToHost);
+        if (d.logit_correction)
+            basalt::core::device_copy(p.slot_scale, w.lc_slot_scale, (size_t) d.lc_slots * 4, cudaMemcpyDeviceToHost);
         p.ready = true;
     }
     try {
@@ -415,6 +440,10 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
         bk::rms_norm_rows(tap.hidden_row(row), w.hnorm, p.cat + E, 1, E, d.rms_eps, st, 2 * E);
         p.mm(w.eh_proj, p.cat, 2 * E, p.fused, E, 2 * E, E, 1, st);
         dfly_gate_add(p.emb0, p.fused, w.fuse_gate, E, p.X, st);
+        if (d.fuse012) {   // the fused input joins rows 1 and 2 too, each with its own gate
+            if (R > 1) dfly_gate_add(p.X + E, p.fused, w.fuse_gate1, E, p.X + E, st);
+            if (R > 2) dfly_gate_add(p.X + 2 * (size_t) E, p.fused, w.fuse_gate2, E, p.X + 2 * (size_t) E, st);
+        }
 
         MlaArgs a;
         a.heads = H;
@@ -435,7 +464,7 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
                 err = "dfly: " + std::to_string(nctxs[i]) + " selected rows";
                 return false;
             }
-            for (int r = 0; r < kDflyBlock; ++r) {
+            for (int r = 0; r < kDflyMaxRows; ++r) {
                 p.meta_h[i * 16 + r] = 0;
                 p.meta_h[i * 16 + 8 + r] = r < R ? nctxs[i] + r + 1 : 1;
             }
@@ -480,7 +509,7 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
             RowSpans rs;
             rs.firsts = p.meta_d + i * 16;
             rs.counts = p.meta_d + i * 16 + 8;
-            mla_attend(p.qcur, p.ctx, rs, R, L.sink, a, 0, p.env.sel_cap + kDflyBlock, p.attw, p.olat, st);
+            mla_attend(p.qcur, p.ctx, rs, R, L.sink, a, 0, p.env.sel_cap + kDflyMaxRows, p.attw, p.olat, st);
             dfly_expand_v(L.kv_b, p.olat, R, H, p.vout, st);
             p.mmq(L.gate, p.in_q8, p.gate, E, H * kDflyV, R, st, true);
             mul_sigmoid(p.gate, p.vout, R * H * kDflyV, st);
@@ -547,27 +576,51 @@ bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std:
                 return false;
             }
             cudaMemcpyAsync(p.pe, p.h_pe, (size_t) E * 4, cudaMemcpyHostToDevice, st);
-            // Hidden-Correction: h' = h + down(silu(gate(c)) * up(c)), c = hidden_norm(h) :: embed_norm(embed(previous))
-            const float* zrow = p.z + (size_t) (j + 1) * E;
-            {
-            bk::PdlScope pdl(true, /*first_plain=*/true);
-            bk::rms_norm_rows(zrow, w.hc_hidden_norm, p.cat, 1, E, d.rms_eps, st, 2 * E);
-            bk::rms_norm_rows(p.pe, w.hc_embed_norm, p.cat + E, 1, E, d.rms_eps, st, 2 * E);
-            bk::native_quantize_q8_1(p.cat, p.in_q8, 2 * E, 1, st);   // the gate and up read it
-            if (2 * E == 6144) {
-                const Q8xMat mats[2] = {
-                    {w.hc_gate, p.in_q8, p.hg, d.hc_ffn},
-                    {w.hc_up, p.in_q8, p.hu, d.hc_ffn},
-                };
-                q8x_mmvq(mats, 2, 2 * E, 1, st);
+            const float* zrow = p.z + (size_t) (d.sample_from_anchor ? j : j + 1) * E;
+            const float* head_in = zrow;   // the hidden the head reads (DFly2: the hidden-corrected one)
+            if (d.hidden_correction) {
+                // Hidden-Correction: h' = h + down(silu(gate(c)) * up(c)), c = hidden_norm(h) :: embed_norm(embed(previous))
+                bk::PdlScope pdl(true, /*first_plain=*/true);
+                bk::rms_norm_rows(zrow, w.hc_hidden_norm, p.cat, 1, E, d.rms_eps, st, 2 * E);
+                bk::rms_norm_rows(p.pe, w.hc_embed_norm, p.cat + E, 1, E, d.rms_eps, st, 2 * E);
+                bk::native_quantize_q8_1(p.cat, p.in_q8, 2 * E, 1, st);   // the gate and up read it
+                if (2 * E == 6144) {
+                    const Q8xMat mats[2] = {
+                        {w.hc_gate, p.in_q8, p.hg, d.hc_ffn},
+                        {w.hc_up, p.in_q8, p.hu, d.hc_ffn},
+                    };
+                    q8x_mmvq(mats, 2, 2 * E, 1, st);
+                } else {
+                    p.mmq(w.hc_gate, p.in_q8, p.hg, 2 * E, d.hc_ffn, 1, st);
+                    p.mmq(w.hc_up, p.in_q8, p.hu, 2 * E, d.hc_ffn, 1, st);
+                }
+                bk::swiglu_scaled(p.hg, p.hu, nullptr, nullptr, p.hh, 1, d.hc_ffn, d.hc_ffn, st);
+                p.mm(w.hc_down, p.hh, d.hc_ffn, p.hd, E, d.hc_ffn, E, 1, st);
+                add_vectors(zrow, p.hd, p.hcout, E, st);
+                head_in = p.hcout;
+                f32_gemm_rows(p.hcout, w.conf_w, 1, E, 1.0f, 1, p.craw, st);
+            } else if (d.logit_correction) {
+                // Logit correction: low = down(swiglu(gate(c)) * up(c)), c = lc_hidden_norm(h) :: lc_embed_norm(e(prev));
+                // low *= slot_scale[j]; the corrected logits are head . h + out_proj(low)
+                bk::PdlScope pdl(true, /*first_plain=*/true);
+                bk::rms_norm_rows(zrow, w.lc_hidden_norm, p.lc_cat, 1, E, d.rms_eps, st, 2 * E);
+                bk::rms_norm_rows(p.pe, w.lc_embed_norm, p.lc_cat + E, 1, E, d.rms_eps, st, 2 * E);
+                bk::native_quantize_q8_1(p.lc_cat, p.in_q8, 2 * E, 1, st);
+                p.mmq(w.lc_gate, p.in_q8, p.lc_g, 2 * E, d.lc_ffn, 1, st);
+                p.mmq(w.lc_up, p.in_q8, p.lc_u, 2 * E, d.lc_ffn, 1, st);
+                bk::swiglu_scaled(p.lc_g, p.lc_u, nullptr, nullptr, p.lc_hh, 1, d.lc_ffn, d.lc_ffn, st);
+                p.mm(w.lc_down, p.lc_hh, d.lc_ffn, p.lc_low, d.lc_rank, d.lc_ffn, d.lc_rank, 1, st);
+                dfly_scale(p.lc_low, p.slot_scale[j], d.lc_rank, st);
+                const int cw = d.conf_with_lc ? E + d.lc_rank : E;
+                const float* cin = zrow;
+                if (d.conf_with_lc) {
+                    cudaMemcpyAsync(p.conf_in, zrow, (size_t) E * 4, cudaMemcpyDeviceToDevice, st);
+                    cudaMemcpyAsync(p.conf_in + E, p.lc_low, (size_t) d.lc_rank * 4, cudaMemcpyDeviceToDevice, st);
+                    cin = p.conf_in;
+                }
+                f32_gemm_rows(cin, w.conf_w, 1, cw, 1.0f, 1, p.craw, st);
             } else {
-                p.mmq(w.hc_gate, p.in_q8, p.hg, 2 * E, d.hc_ffn, 1, st);
-                p.mmq(w.hc_up, p.in_q8, p.hu, 2 * E, d.hc_ffn, 1, st);
-            }
-            bk::swiglu_scaled(p.hg, p.hu, nullptr, nullptr, p.hh, 1, d.hc_ffn, d.hc_ffn, st);
-            p.mm(w.hc_down, p.hh, d.hc_ffn, p.hd, E, d.hc_ffn, E, 1, st);
-            add_vectors(zrow, p.hd, p.hcout, E, st);
-            f32_gemm_rows(p.hcout, w.conf_w, 1, E, 1.0f, 1, p.craw, st);
+                f32_gemm_rows(zrow, w.conf_w, 1, E, 1.0f, 1, p.craw, st);
             }
             cudaMemcpyAsync(p.h_conf, p.craw, 4, cudaMemcpyDeviceToHost, st);
             if (need) {
@@ -579,8 +632,18 @@ bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std:
                     return true;
                 }
             }
-            bk::native_quantize_q8_1(p.hcout, p.act_q8, E, 1, st);
-            bk::q80_screen_top1(w.head_screen, w.head_q8, p.act_q8, E, d.vocab, p.screen, p.pick, st);
+            if (d.logit_correction) {
+                // the full corrected logits: the target's head over h plus the correction, argmax (ties to the lower id)
+                bk::native_quantize_q8_1(zrow, p.act_q8, E, 1, st);
+                bk::native_mmvq(8, w.head_q8, p.act_q8, p.logits, E, d.vocab, 1, st);
+                bk::native_quantize_q8_1(p.lc_low, p.act_q8, d.lc_rank, 1, st);
+                bk::native_mmvq(8, w.lc_out, p.act_q8, p.delta, d.lc_rank, d.vocab, 1, st);
+                add_vectors(p.logits, p.delta, p.logits, d.vocab, st);
+                dfly_argmax(p.logits, d.vocab, p.pick, st);
+            } else {
+                bk::native_quantize_q8_1(head_in, p.act_q8, E, 1, st);
+                bk::q80_screen_top1(w.head_screen, w.head_q8, p.act_q8, E, d.vocab, p.screen, p.pick, st);
+            }
             cudaMemcpyAsync(p.h_tok, p.pick, 4, cudaMemcpyDeviceToHost, st);
             if (on_row && j > 0) on_row(j, prev);
             if (!synced()) return false;
@@ -633,10 +696,10 @@ model::Result DflyHook::draft_begin(int32_t anchor, int64_t pos, int n, const st
     if (!runner_) return {model::Status::NotImplemented, "hy4flash: the pack has no drafter, or --spec is 0"};
     pending_ = 0;
     const int row = tap_->source_row(pos);
-    if (row < 0 || pos + kDflyBlock > ctx_) return {};   // no hidden state to draft from (a prompt's end): the window goes plain
+    n = std::clamp(n, 1, dfly_max_drafts(w_->dims));
+    if (row < 0 || pos + n + 1 > ctx_) return {};   // no hidden state to draft from (a prompt's end) or no room for the window: plain
     const void* caches[kDflyMaxLayers];
     for (int i = 0; i < w_->dims.layers; ++i) caches[i] = cache[(size_t) w_->dims.kv_layers[(size_t) i]];
-    n = std::clamp(n, 1, kDflyDrafts);
     std::string err;
     if (!runner_->begin(anchor, pos, n, *tap_, row, caches, stream, err, rope_pos)) return {model::Status::Error, "hy4flash: " + err};
     pending_ = n;
@@ -668,8 +731,8 @@ model::Result DflyHook::draft_end(int32_t* ids, float* conf, int max_n, int& n, 
     n = 0;
     if (pending_ == 0) return {};
     std::string err;
-    int32_t tok[kDflyDrafts];
-    float ch[kDflyDrafts];
+    int32_t tok[kDflyMaxDrafts];
+    float ch[kDflyMaxDrafts];
     const int block = pending_, most = std::min(max_n, block);
     pending_ = 0;
     int made = 0;
@@ -677,8 +740,9 @@ model::Result DflyHook::draft_end(int32_t* ids, float* conf, int max_n, int& n, 
     if (need) wanted = [&](const float* c, int j) { return j < most && need(c, j, most); };
     if (!runner_->finish(tok, ch, made, stream, err, on_row_, wanted)) return {model::Status::Error, "hy4flash: " + err};
     if (dump_pos_ >= 0 && !dump_.empty()) {   // --diag-dump: what the block computed
-        std::vector<float> z((size_t) (block + 1) * w_->dims.E), a(w_->dims.E), m(w_->dims.E);
-        runner_->copy_block(z.data(), block + 1, stream);
+        const int rows = w_->dims.sample_from_anchor ? block : block + 1;
+        std::vector<float> z((size_t) rows * w_->dims.E), a(w_->dims.E), m(w_->dims.E);
+        runner_->copy_block(z.data(), rows, stream);
         embed_(dump_anchor_, a.data());
         embed_(w_->dims.mask_id, m.data());
         const std::string base = dump_ + "/dfly_" + std::to_string(dump_pos_) + "_out_";

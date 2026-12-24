@@ -31,4 +31,10 @@ void dfly_gather_rows_fp8(const uint8_t* cache, const int32_t* cells, int n, uin
 /// out[i] = base[i] + gate[i] * fused[i] for i < n (the Gated Fusion's residual).
 void dfly_gate_add(const float* base, const float* fused, const float* gate, int n, float* out, void* stream);
 
+/// x[i] *= scale for i < n (the logit correction's slot scale).
+void dfly_scale(float* x, float scale, int n, void* stream);
+
+/// out = the index of the largest of `n` floats, the lower index on a tie (the logit-corrected draft's pick).
+void dfly_argmax(const float* x, int n, int32_t* out, void* stream);
+
 }  // namespace basalt::models::hy4flash

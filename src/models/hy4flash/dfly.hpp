@@ -34,6 +34,15 @@
 // steers the draft policy's window choice); rope positions are text positions, so after a picture the block turns by the
 // text's rotary position; the draft layers read sparse target layers (checked at load); a pack with a context local window
 // (dfly_context_local_window) is refused.
+//
+// DFly2.1 (Hy4.1-flash) keeps the five layers and both shares, and changes the block and the heads; meta.dfly2 records each:
+//   * sample_from_anchor: the anchor's own row drafts the first token, so n drafts take n rows (the anchor and n - 1 masks)
+//     at pos .. pos + n - 1, and draft j reads row j. DFly2 takes n + 1 rows (the anchor supplies K/V and the fusion only)
+//     and draft j reads row j + 1.
+//   * mtp_fusion fuse012: the fused input joins rows 1 and 2 too, gated by gate1 and gate2 (slot0: row 0 with gate).
+//   * logit correction replaces hidden correction: c = lc_hidden_norm(h) :: lc_embed_norm(e(prev)), low = down(swiglu(gate(c))
+//     * up(c)), low *= slot_scale[j], logits += out_proj(low); the pick is the full corrected logits' argmax (no 2-bit screen).
+//   * the confidence head reads [h, low] when confidence_head_with_lc, h alone otherwise.
 #pragma once
 
 #include "basalt/core/loader.hpp"
@@ -41,6 +50,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/program/options.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -53,9 +63,12 @@ namespace basalt::models::hy4flash {
 
 struct Pack;
 
-constexpr int kDflyBlock = 6;       ///< rows of a full block: the anchor and five masks
-constexpr int kDflyDrafts = kDflyBlock - 1;
-constexpr int kDflyMaxWindow = 8;   ///< widest decode window the model verifies (prompt lookup may exceed kDflyBlock)
+constexpr int kDflyBlock = 6;       ///< rows of a DFly2 block (the anchor and five masks) and its default --spec
+constexpr int kDflyDrafts = 5;      ///< a DFly2 drafter's drafts
+constexpr int kDflyMaxBlock = 8;    ///< widest block a drafter may declare (DFly2.1: the anchor and seven masks at most)
+constexpr int kDflyMaxDrafts = kDflyMaxBlock - 1;
+constexpr int kDflyMaxRows = kDflyMaxBlock;   ///< rows the block scratch holds
+constexpr int kDflyMaxWindow = 8;   ///< widest decode window the model verifies (prompt lookup may exceed the block)
 constexpr int kDflyTapRows = 16;    ///< rows of a window the tap keeps (the draft policy's widest window)
 constexpr int kDflyMaxLayers = 8;
 
@@ -63,11 +76,25 @@ constexpr int kDflyMaxLayers = 8;
 struct DflyDims {
     int layers = 0, E = 0, q_lora = 0, heads = 0, ffn = 0, hc_ffn = 0;
     int vocab = 0, mask_id = 0;
+    int block = kDflyBlock;            ///< dfly_block_size: the decode window (the anchor row and the drafts)
+    bool sample_from_anchor = false;   ///< the anchor row drafts (DFly2.1); false: rows 1..n do (DFly2)
+    bool fuse012 = false;              ///< mtp_fusion fuse012: the fused input joins rows 1 and 2 too (gate1, gate2)
+    bool hidden_correction = true;     ///< DFly2's sequential hidden correction before the head
+    bool logit_correction = false;     ///< DFly2.1's low-rank logit correction at the head
+    int lc_rank = 0, lc_ffn = 0, lc_slots = 0;   ///< its rank, FFN width and slot count (slot_scale)
+    bool conf_with_lc = false;         ///< the confidence head reads [h, low]
     int topk = 2048;                  ///< the target's selection width (dfly_target_index_topk)
     float rms_eps = 1e-5f, rope_base = 1e7f;
     std::vector<int> kv_layers;       ///< the target layer whose cache each draft layer reads
     std::vector<int> idx_layers;      ///< the target layer whose selection each draft layer reads
 };
+
+/// The most drafts a block of `d` may make (the block minus the anchor, capped by the logit correction's slots).
+inline int dfly_max_drafts(const DflyDims& d) {
+    int m = d.block - 1;
+    if (d.logit_correction && d.lc_slots > 0 && d.lc_slots < m) m = d.lc_slots;
+    return std::min(std::max(m, 0), kDflyMaxDrafts);
+}
 
 struct DflyTensor {
     uint64_t offset = 0, bytes = 0;   ///< absolute in the file
@@ -123,8 +150,10 @@ public:
     DflyDims dims;
     std::vector<DflyLayer> layer;
     const void *eh_proj = nullptr, *hc_gate = nullptr, *hc_up = nullptr, *hc_down = nullptr;   // Q8_0
-    const float *enorm = nullptr, *hnorm = nullptr, *fuse_gate = nullptr, *hc_hidden_norm = nullptr, *hc_embed_norm = nullptr,
-                *final_norm = nullptr, *conf_w = nullptr, *conf_b = nullptr;
+    const void *lc_gate = nullptr, *lc_up = nullptr, *lc_down = nullptr, *lc_out = nullptr;   // Q8_0: the logit correction's projections
+    const float *enorm = nullptr, *hnorm = nullptr, *fuse_gate = nullptr, *fuse_gate1 = nullptr, *fuse_gate2 = nullptr,
+                *hc_hidden_norm = nullptr, *hc_embed_norm = nullptr, *lc_hidden_norm = nullptr, *lc_embed_norm = nullptr,
+                *lc_slot_scale = nullptr, *final_norm = nullptr, *conf_w = nullptr, *conf_b = nullptr;
     const void* head_q8 = nullptr;   ///< the target's Q8_0 head (the model's tensor): the drafts read it as the target does
     void* head_screen = nullptr;     ///< its 2-bit copy (kernels/q80_screen.hpp)
 
@@ -197,10 +226,11 @@ public:
     static std::unique_ptr<DflyRunner> create(const Env& env, std::string& err);
     ~DflyRunner();
 
-    /// Enqueues the block of `n` drafts (1..5) after `anchor` at `pos` on `stream`: the target's caches `cache[i]` (draft
-    /// layer i's: fp16 rows of 576, or FP8 rows with Env::fp8) and the tap's row `row`. Nothing is read from the host but the
-    /// embeddings. With FP8 caches the block's own rows are rounded to FP8 rows too, as the target's would be. `rope_pos`: the
-    /// rotary position of cell `pos` (< 0: `pos`); after a picture the text runs behind the cells (vision.hpp).
+    /// Enqueues the block of `n` drafts (1 .. dfly_max_drafts(dims)) after `anchor` at `pos` on `stream`: the target's
+    /// caches `cache[i]` (draft layer i's: fp16 rows of 576, or FP8 rows with Env::fp8) and the tap's row `row`. Nothing is
+    /// read from the host but the embeddings. With FP8 caches the block's own rows are rounded to FP8 rows too, as the
+    /// target's would be. `rope_pos`: the rotary position of cell `pos` (< 0: `pos`); after a picture the text runs behind
+    /// the cells (vision.hpp).
     bool begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, int row, const void* const* cache, void* stream,
                std::string& err, int64_t rope_pos = -1);
     /// Runs the heads over the block begin() made, in order, each with the token before it: the `made` drafts (the
@@ -273,8 +303,8 @@ bool dfly_draft_loop(int n, int32_t anchor,
                      const std::function<bool(int j, int32_t previous, int32_t& token, float& conf, bool& go)>& step,
                      int32_t* ids, float* conf, int& made);
 
-/// With the pack's `dfly` section present --spec defaults to the whole block (6), else 0; a --spec of 2 or more without a
-/// drafter or an oracle file is dropped with a warning.
+/// With the pack's `dfly` section present --spec defaults to the whole block (6 for DFly2, 8 for DFly2.1), else 0; a --spec
+/// of 2 or more without a drafter or an oracle file is dropped with a warning.
 void dfly_finish_flags(program::CommonOptions& o);
 
 }  // namespace basalt::models::hy4flash

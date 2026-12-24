@@ -18,6 +18,15 @@ CONFIG = {"text_config": {"dfly_num_hidden_layers": 2, "dfly_mask_token_id": 7, 
                           "dfly_context_local_window": None, "dfly_mtp_fusion": "slot0",
                           "dfly_enable_hidden_correction": True}}
 
+DFLY21 = {"text_config": {"dfly_num_hidden_layers": 2, "dfly_mask_token_id": 7, "dfly_target_kv_layers": [3, 5],
+                         "dfly_target_index_layer": [3, 5], "dfly_target_index_topk": 2048,
+                         "dfly_context_local_window": None, "dfly_mtp_fusion": "fuse012",
+                         "dfly_enable_hidden_correction": False, "dfly_enable_logit_correction": True,
+                         "dfly_logit_correction_rank": 64, "dfly_logit_correction_intermediate_size": 96,
+                         "dfly_logit_correction_num_slots": 7, "dfly_sample_from_anchor": True, "dfly_block_size": 8,
+                         "dfly_enable_confidence_head": True, "dfly_confidence_head_with_lc": True,
+                         "hidden_size": 128, "vocab_size": 300}}
+
 
 def bf16(n, seed):
     r = random.Random(seed)
@@ -88,6 +97,53 @@ class DflyAttachTest(unittest.TestCase):
         dfly_attach.add_dfly(self.args())
         with self.assertRaises(SystemExit):
             dfly_attach.add_dfly(self.args(undo_dir=str(self.t / "undo2")))
+
+    def test_a_dfly21_drafter_records_block_fusion_logit_correction_and_confidence(self):
+        names21 = sorted(dfly_attach.wanted(2, fusion="fuse012", hidden_correction=False, logit_correction=True))
+        self.assertIn("mtp_fusion.gate1", names21)
+        self.assertIn("logit_correction.slot_scale", names21)
+        self.assertNotIn("hidden_correction.gate_proj.weight", names21)
+        st21 = self.t / "dfly21.safetensors"
+        write_safetensors(st21, [dfly_attach.PREFIX + n for n in names21])
+        rec = dfly_attach.dfly_record(st21, DFLY21)
+        self.assertEqual((rec["block_size"], rec["mtp_fusion"], rec["sample_from_anchor"]), (8, "fuse012", True))
+        self.assertEqual((rec["enable_hidden_correction"], rec["enable_logit_correction"]), (False, True))
+        self.assertEqual((rec["logit_correction_rank"], rec["logit_correction_intermediate_size"],
+                          rec["logit_correction_num_slots"]), (64, 96, 7))
+        self.assertEqual((rec["enable_confidence_head"], rec["confidence_head_with_lc"]), (True, True))
+        self.assertEqual(len(rec["tensors"]), len(names21))
+        self.assertNotIn("hidden_correction.gate_proj.weight", rec["tensors"])
+        self.assertIn("logit_correction.out_proj.weight", rec["tensors"])
+        # a DFly2 config keeps the DFly2 defaults
+        write_safetensors(self.st, self.names)
+        old = dfly_attach.dfly_record(self.st, CONFIG)
+        self.assertEqual((old["block_size"], old["mtp_fusion"], old["sample_from_anchor"], old["enable_hidden_correction"],
+                          old["enable_logit_correction"], old["confidence_head_with_lc"]),
+                         (6, "slot0", False, True, False, False))
+        # confidence_head_with_lc is inferred from the head's width when the config omits it
+        no_key = {"text_config": {k: v for k, v in DFLY21["text_config"].items() if k != "dfly_confidence_head_with_lc"}}
+        head, data = {}, b""
+        for i, n in enumerate(sorted(dfly_attach.wanted(2, fusion="fuse012", hidden_correction=False, logit_correction=True))):
+            conf = n == "confidence_head.proj.weight"
+            raw = b"\0" * (192 * 2) if conf else bf16(6, i)
+            shape = [1, 192] if conf else [2, 3]
+            full = dfly_attach.PREFIX + n
+            head[full] = {"dtype": "BF16", "shape": shape, "data_offsets": [len(data), len(data) + len(raw)]}
+            data += raw
+        h = json.dumps(head).encode()
+        st = self.t / "dfly21infer.safetensors"
+        st.write_bytes(struct.pack("<Q", len(h)) + h + data)
+        self.assertTrue(dfly_attach.dfly_record(st, no_key)["confidence_head_with_lc"])
+        # contradictory or out-of-range settings are refused
+        both = {"text_config": {**DFLY21["text_config"], "dfly_enable_hidden_correction": True}}
+        with self.assertRaises(SystemExit):
+            dfly_attach.dfly_record(st21, both)
+        bad_block = {"text_config": {**DFLY21["text_config"], "dfly_block_size": 9}}
+        with self.assertRaises(SystemExit):
+            dfly_attach.dfly_record(st21, bad_block)
+        lc_without = {"text_config": {**DFLY21["text_config"], "dfly_enable_logit_correction": False}}
+        with self.assertRaises(SystemExit):
+            dfly_attach.dfly_record(st21, lc_without)
 
     def test_truncated_safetensors_and_size_mismatch_are_refused(self):
         write_safetensors(self.st, self.names)
