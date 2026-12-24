@@ -26,7 +26,6 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     basalt::core::Diag& diag = basalt::core::diagnostics();
     const std::string text = value.text != nullptr ? value.text : "";
     switch (row.id) {
-    case Flag::prompt_cache_every: o.prompt_cache_every = value.number; break;
     case Flag::dump_residual: o.dump_residual = text; break;
     case Flag::dump_mixed: o.dump_mixed = text; break;
     case Flag::dump_routing: o.dump_routing = text; break;
@@ -90,7 +89,6 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::expert_profile_save: o.expert_profile_save = text; break;
     case Flag::expert_profile_save_every: o.expert_profile_save_min = value.real; break;
     case Flag::gpu_stages: o.gpu_stages = true; break;
-    case Flag::mmap_experts: o.mmap_experts = true; break;
     case Flag::kv_disk: o.kv_disk = text; break;
     case Flag::shared_expert_arena: o.shared_expert_arena = text; break;
     case Flag::resident_cpu_experts: o.resident_cpu_experts = o.resident_cpu_explicit = true; break;

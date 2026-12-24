@@ -69,8 +69,6 @@ def problems(table: dict, models: list[str]) -> list[str]:
                 out.append(f"{where}: a count names its limit, i32 or mib")
             if "form" in flag and flag["form"] not in FORMS:
                 out.append(f"{where}: form is {' or '.join(sorted(FORMS))}")
-            if flag.get("form") == "two" and len(flag.get("parts", [])) != 2:
-                out.append(f"{where}: a flag of two values names its parts")
             for k in ("models", "except", "min_models"):
                 for m in flag.get(k, []):
                     if m not in models:

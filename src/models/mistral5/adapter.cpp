@@ -99,6 +99,10 @@ public:
         if (o.engram_cache_rows < 0 || o.engram_cache_rows > UINT32_MAX) {
             return 2;
         }
+        if (o.mmap_experts && o.gpu_mode == "tensor") {
+            basalt::log::error("basalt mistral5", "--mmap-experts is not supported with --gpu-mode tensor");
+            return 2;
+        }
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
         if (!o.spec_given) o.spec = 4;
         return std::nullopt;

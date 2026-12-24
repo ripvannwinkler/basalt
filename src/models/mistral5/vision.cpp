@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -217,15 +218,10 @@ void ImageEncoder::release_cache() {
 
 uint64_t ImageEncoder::region_bytes() const { return impl_ ? impl_->carve(nullptr, impl_->max_patches()).bytes : 0; }
 
-uint64_t ImageEncoder::staged_bytes(const Geometry& g) {
-    const uint64_t W = (uint64_t) g.v_width, F = (uint64_t) g.v_ff, E = (uint64_t) g.n_embd, pp = 3ull * g.v_patch * g.v_patch;
-    // the globals as stage() lays them (the patch embedding widened to fp32), then every layer's slices
-    const uint64_t globals = align(W * pp * 2 * 2) + align(W * 4) + align(W * 4) + align(W * W * 4 * 2) + align(E * W * 2) + align(E * E * 2);
-    const uint64_t layer = align(3 * W * W * 2) + align(W * W * 2) + align(2 * F * W * 2) + align(W * F * 2) + align(W * 4) + align(W * 4);
-    return globals + (uint64_t) g.v_layers * layer;
-}
+uint64_t ImageEncoder::staged_bytes(const Geometry& g) { return staged_bytes_ring(g); }
 
-bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, bool disk_io, bool allow_cache) {
+bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, bool disk_io, bool allow_cache,
+                         uint64_t ram_reserve, const platform::HostMemory* hm_override) {
     const Geometry& g = pack.geo;
     auto m = std::make_unique<Impl>();
     m->W = g.v_width;
@@ -278,12 +274,21 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, bool disk_i
     ls.attn_norm = slice((uint64_t) W * 4);
     ls.ffn_norm = slice((uint64_t) W * 4);
     ls.bytes = o;
-    m->host_bytes = m->g_bytes + (uint64_t) m->layers * ls.bytes;
-    if (m->host_bytes != staged_bytes(g)) {
+    const uint64_t buffers = m->layers > 0 ? std::min<uint64_t>(2, (uint64_t) m->layers) * ls.bytes : 0;
+    const uint64_t ring_bytes = m->g_bytes + buffers;
+    const uint64_t full_bytes = m->g_bytes + (uint64_t) m->layers * ls.bytes;
+    m->fd = fd;
+    if (ring_bytes != staged_bytes_ring(g) || full_bytes != staged_bytes_full(g)) {
         err = "the encoder's staged size differs from its plan";
         return false;
     }
+    m->host_bytes = full_bytes;
     m->fd = fd;
+    if (!disk_io) {
+        platform::HostMemory hm;
+        const bool have_hm = hm_override ? (hm = *hm_override, true) : platform::host_available_memory(hm);
+        if (have_hm && !can_pin_all(g, hm, ram_reserve)) disk_io = true;
+    }
     m->disk_io = disk_io;
     m->allow_cache = allow_cache;
     auto record = [&](const std::string& name, int type, uint64_t bytes, uint64_t dst_off, bool widen_bf16,
@@ -354,14 +359,7 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, const float* brk, c
     vision::Image img;
     std::vector<uint8_t> alpha;
     if (!vision::decode_image(data, bytes, img, err, vision::kMaxImagePixels, &alpha)) return false;
-    if (!alpha.empty()) {   // a transparent picture over white, as PIL's paste with its alpha as the mask
-        for (size_t i = 0; i < alpha.size(); ++i)
-            for (int c = 0; c < 3; ++c) {
-                const int a = alpha[i], s = img.rgb[i * 3 + c];
-                const int t = 255 * (255 - a) + s * a + 128;
-                img.rgb[i * 3 + c] = (uint8_t) (((t >> 8) + t) >> 8);
-            }
-    }
+    vision::over_white(img, alpha);
     const ImagePlan p = plan_image(img.w, img.h, impl_->image);
     std::vector<float> planar;
     preprocess(img, p, planar);
@@ -534,7 +532,10 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
         }
         for (int l = 0; ok && l < m.layers; ++l) {
             const int b = l & 1;
-            cudaStreamWaitEvent(s, ready[b], 0);
+            if (!cuda_ok(cudaStreamWaitEvent(s, ready[b], 0), "waiting for an encoder layer transfer", err)) {
+                ok = false;
+                break;
+            }
             const uint8_t* L = r.layer[b];
             const uint16_t* qkv_w = (const uint16_t*) (L + m.ls.qkv);
             float* qkv = (float*) r.big;
@@ -570,7 +571,10 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
                 v_swiglu(gu, rc, F, act, s);
                 if (!linear(act, L + m.ls.down, r.x + (size_t) r0 * W, rc, F, W, CUDA_R_16BF, CUDA_R_32F, true)) break;
             }
-            cudaEventRecord(freed[b], s);
+            if (ok && !cuda_ok(cudaEventRecord(freed[b], s), "recording encoder layer completion", err)) {
+                ok = false;
+                break;
+            }
             if (ok && l + 2 < m.layers) fetch(l + 2);
         }
         if (ok) {

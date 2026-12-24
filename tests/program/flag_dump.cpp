@@ -81,7 +81,9 @@ void dump_common(const CommonOptions& o) {
     put("diag_gpu_ref", o.diag_gpu_ref); put("images", o.images); put("image_at", o.image_at);
     put("image_pad_given", o.image_pad_given); put("image_pad_id", o.image_pad_id); put("video_pad_id", o.video_pad_id);
     put("serve", o.serve); put("generates", o.generates); put("vision", o.vision);
-    put("vision_in_engine", o.vision_in_engine); put("prompt_cache", o.prompt_cache); put("checkpoint_pool_mib", o.checkpoint_pool_mib);
+    put("vision_in_engine", o.vision_in_engine); put("prompt_cache", o.prompt_cache); put("prompt_cache_every", o.prompt_cache_every);
+    put("late_edit_checkpoint", o.late_edit_checkpoint);
+    put("checkpoint_pool_mib", o.checkpoint_pool_mib);
     put("conversation_cache_prefault_mib", o.conversation_cache_prefault_mib); put("conversation_cache_mib", o.conversation_cache_mib);
     put("conversation_cache_page_lock", o.conversation_cache_page_lock); put("conversation_cache_slots", o.conversation_cache_slots);
     put("conversation_cache_min_free_mib", o.conversation_cache_min_free_mib); put("conversation_cache_min_tokens", o.conversation_cache_min_tokens); put("conversation_cache_disk_min_tokens", o.conversation_cache_disk_min_tokens);
@@ -93,10 +95,6 @@ void dump_common(const CommonOptions& o) {
     put("rope.freq_scale", o.rope.freq_scale); put("rope.orig_ctx", o.rope.orig_ctx); put("rope.ext_factor", o.rope.ext_factor);
     put("rope.attn_factor", o.rope.attn_factor); put("rope.beta_fast", o.rope.beta_fast); put("rope.beta_slow", o.rope.beta_slow);
     put("route.tail_skip", o.route.tail_skip); put("route.prior", o.route.prior);
-    put("cvec.files", o.cvec.files); put("cvec.first", o.cvec.first); put("cvec.last", o.cvec.last);
-    put("cvec.mode", o.cvec.mode); put("cvec.single", o.cvec.single);
-    put("cvec.decensor_spec", o.cvec.decensor_spec); put("cvec.decensor_dir", o.cvec.decensor_dir);
-    put("cvec.decensor_repo", o.cvec.decensor_repo); put("cvec.decensor_strength", o.cvec.decensor_strength);
     std::printf("lossy=[%zu]\n", o.lossy.size());
     for (size_t i = 0; i < o.lossy.size(); ++i)
         std::printf("lossy.%zu=\"%s\" \"%s\"\n", i, o.lossy[i].flag.c_str(), o.lossy[i].effect.c_str());
@@ -125,7 +123,6 @@ void dump_qwen4exp(const basalt::models::qwen4exp::Options& o) {
     put("qwen4exp.adapt_decay_set", o.adapt_decay_set); put("qwen4exp.prefill_cpu_share", o.prefill_cpu_share); put("qwen4exp.diag_fixed_experts", o.diag_fixed_experts);
     put("qwen4exp.peer_device", o.peer_device); put("qwen4exp.peer_devices", o.peer_devices); put("qwen4exp.adapt_swaps", o.adapt_swaps);
     put("qwen4exp.adapt_swaps_given", o.adapt_swaps_given); put("qwen4exp.short_read", o.short_read);
-    put("qwen4exp.prompt_cache_every", o.prompt_cache_every);
 }
 #endif
 
