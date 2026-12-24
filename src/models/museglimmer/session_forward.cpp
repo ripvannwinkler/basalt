@@ -6,7 +6,9 @@
 #include "basalt/kernels/cvec.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/row_norm.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 
 namespace basalt::models::museglimmer {
 
@@ -143,9 +145,29 @@ void Session::body(int rows, int head, float* logits, bool tree) {
     layers(x, 0, g_.n_layers, rows, stream_, tree);
     if (head <= 0) return;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
-    const Mat& hm = m_.head();
-    product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
-    softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+    if (m_.pack().has_iq) {
+        const IqMat& hm = m_.iq_head();
+        if (head >= 2 && x.iq_mmq) {
+            namespace mmq = basalt::prefill::mmq;
+            bf16_to_f32_rows(x.act, head, E, x.iq_f32, stream_);
+            fill_iota(x.iq_ids, head, stream_);
+            fill_bounds(x.iq_bounds, head, stream_);
+            mmq::quantize(x.iq_f32, nullptr, x.iq_xq, hm.type, E, E, head, stream_);
+            mmq::Product mp;
+            mp.w = hm.w, mp.type = hm.type, mp.w_rows = hm.rows, mp.w_cols = E;
+            mp.n = 1, mp.xq = x.iq_xq, mp.bounds = x.iq_bounds, mp.ids = x.iq_ids;
+            mp.total_rows = head, mp.max_rows = head, mp.dst = x.hraw, mp.ld_dst = hm.rows;
+            x.iq_mmq->run(mp, stream_);
+        } else {
+            bf16_to_q8_1(x.act, head, E, x.iq_q8, stream_);
+            bk::iq_mmvq(hm.type, hm.w, x.iq_q8, x.hraw, (int) E, (int) hm.rows, head, stream_);
+        }
+        softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+    } else {
+        const Mat& hm = m_.head();
+        product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
+        softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+    }
 }
 
 // the keys a decode row's attention finds in L2 (attn_prep's warm_keys): every window layer's, the latest of a global
@@ -159,6 +181,126 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
+        if (m_.pack().has_iq) {
+            namespace mmq = basalt::prefill::mmq;
+            const bool use_mmq = (rows >= 2 && x.iq_mmq != nullptr);
+            if (use_mmq && l == l0) {
+                fill_iota(x.iq_ids, rows, st);
+                fill_bounds(x.iq_bounds, rows, st);
+            }
+            // Matches mmq.cuh mmq_get_q8_1_ds_layout: 0 = D4, 1 = DS4, 2 = D2S6.
+            auto ds_slot = [](int t) -> int {
+                if (t == 10) return 2;                               // Q2_K -> D2S6
+                if (t == 7 || t == 12 || t == 13 || t == 19) return 1; // Q5_1, Q4_K, Q5_K, IQ1_S -> DS4
+                return 0;                                            // D4
+            };
+            auto slot_ptr = [&](int sl) -> void* { return static_cast<uint8_t*>(x.iq_xq) + (size_t) sl * x.iq_xq_stride; };
+            uint32_t qmask = 0;
+            auto mmq_run_on = [&](const IqMat& wm, const float* xin, float* dst, int64_t ld, bool cached,
+                                  mmq::Context* ctx, cudaStream_t run_st) {
+                const int sl = ds_slot(wm.type);
+                void* xq = slot_ptr(sl);
+                if (cached && !(qmask & (1u << sl))) {
+                    mmq::quantize(xin, nullptr, xq, wm.type, wm.K, wm.K, rows, st);
+                    qmask |= (1u << sl);
+                }
+                mmq::Product mp;
+                mp.w = wm.w, mp.type = wm.type, mp.w_rows = wm.rows, mp.w_cols = wm.K;
+                mp.n = 1, mp.xq = xq, mp.bounds = x.iq_bounds, mp.ids = x.iq_ids;
+                mp.total_rows = rows, mp.max_rows = rows, mp.dst = dst, mp.ld_dst = ld;
+                ctx->run(mp, run_st);
+            };
+            auto mmq_run = [&](const IqMat& wm, const float* xin, float* dst, int64_t ld, bool cached) {
+                mmq_run_on(wm, xin, dst, ld, cached, x.iq_mmq.get(), st);
+            };
+            float* pq = x.qg;
+            float* pg = x.qg + (size_t) rows * qd;
+            float* pk = pg + (size_t) rows * qd;
+            float* pv = pk + (size_t) rows * kd;
+            if (use_mmq) {
+                bf16_to_f32_rows(x.act, rows, E, x.iq_f32, st);
+                qmask = 0;
+                const IqMat* qgkv[4] = {&w.iq_q, &w.iq_gate, &w.iq_k, &w.iq_v};
+                for (const IqMat* wm : qgkv) {
+                    const int sl = ds_slot(wm->type);
+                    if (!(qmask & (1u << sl))) {
+                        mmq::quantize(x.iq_f32, nullptr, slot_ptr(sl), wm->type, wm->K, wm->K, rows, st);
+                        qmask |= (1u << sl);
+                    }
+                }
+                cudaEventRecord(x.iq_fork, st);
+                for (int i = 0; i < 3; ++i) cudaStreamWaitEvent(x.iq_st[i], x.iq_fork, 0);
+                mmq_run_on(w.iq_q, x.iq_f32, pq, qd, false, x.iq_mmq.get(), st);
+                mmq_run_on(w.iq_gate, x.iq_f32, pg, qd, false, x.iq_mmq_aux[0].get(), x.iq_st[0]);
+                mmq_run_on(w.iq_k, x.iq_f32, pk, kd, false, x.iq_mmq_aux[1].get(), x.iq_st[1]);
+                mmq_run_on(w.iq_v, x.iq_f32, pv, kd, false, x.iq_mmq_aux[2].get(), x.iq_st[2]);
+                for (int i = 0; i < 3; ++i) {
+                    cudaEventRecord(x.iq_join[i], x.iq_st[i]);
+                    cudaStreamWaitEvent(st, x.iq_join[i], 0);
+                }
+            } else {
+                bf16_to_q8_1(x.act, rows, E, x.iq_q8, st);
+                bk::iq_mmvq(w.iq_q.type, w.iq_q.w, x.iq_q8, pq, (int) E, (int) qd, rows, st);
+                bk::iq_mmvq(w.iq_gate.type, w.iq_gate.w, x.iq_q8, pg, (int) E, (int) qd, rows, st);
+                bk::iq_mmvq(w.iq_k.type, w.iq_k.w, x.iq_q8, pk, (int) E, (int) kd, rows, st);
+                bk::iq_mmvq(w.iq_v.type, w.iq_v.w, x.iq_q8, pv, (int) E, (int) kd, rows, st);
+            }
+            Prep p;
+            p.q = pq, p.k = pk, p.v = pv, p.ldq = qd, p.ldk = p.ldv = kd;
+            p.pos = pos;
+            p.q_scale = g_.q_scale / std::sqrt((float) g_.hd), p.rope = w.rope, p.eps = g_.rms_eps;
+            p.sh = s;
+            p.kv_type = m_.layer_kv_type(l);
+            p.q_out = x.qp;
+            p.kv = kv_segs(l);
+            p.tree = tree ? x.tree : nullptr;
+            p.warm_keys = kWarmKeys;
+            attn_prep(p, rows, st);
+            Attn a;
+            a.q = x.qp, a.pos = pos, a.gate = pg, a.ld_gate = qd, a.sh = s, a.kv_type = m_.layer_kv_type(l);
+            a.kv = p.kv;
+            a.max_keys = s.window > 0 ? s.window : std::max<int64_t>(1024, m_.context());
+            a.scratch = x.attn_scr;
+            a.act = x.act;
+            a.tree = p.tree;
+            attn_rows(a, qd, rows, st);
+            if (use_mmq) {
+                bf16_to_f32_rows(x.act, rows, (int) qd, x.iq_f32, st);
+                qmask = 0;
+                mmq_run(w.iq_o, x.iq_f32, x.tmp, E, true);
+            } else {
+                bf16_to_q8_1(x.act, rows, (int) qd, x.iq_q8, st);
+                bk::iq_mmvq(w.iq_o.type, w.iq_o.w, x.iq_q8, x.tmp, (int) qd, (int) E, rows, st);
+            }
+            add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
+            if (use_mmq) {
+                bf16_to_f32_rows(x.act, rows, E, x.iq_f32, st);
+                qmask = 0;
+                const IqMat* gu[2] = {&w.iq_gate_ff, &w.iq_up};
+                for (const IqMat* wm : gu) {
+                    const int sl = ds_slot(wm->type);
+                    if (!(qmask & (1u << sl))) {
+                        mmq::quantize(x.iq_f32, nullptr, slot_ptr(sl), wm->type, wm->K, wm->K, rows, st);
+                        qmask |= (1u << sl);
+                    }
+                }
+                cudaEventRecord(x.iq_fork, st);
+                cudaStreamWaitEvent(x.iq_st[0], x.iq_fork, 0);
+                mmq_run_on(w.iq_gate_ff, x.iq_f32, x.iq_gate, g_.n_ff, false, x.iq_mmq.get(), st);
+                mmq_run_on(w.iq_up, x.iq_f32, x.iq_up, g_.n_ff, false, x.iq_mmq_aux[0].get(), x.iq_st[0]);
+                cudaEventRecord(x.iq_join[0], x.iq_st[0]);
+                cudaStreamWaitEvent(st, x.iq_join[0], 0);
+                const int dsl = ds_slot(w.iq_down.type);
+                mmq::swiglu_clamped_quantize(x.iq_gate, x.iq_up, slot_ptr(dsl), w.iq_down.type, rows, g_.n_ff, 0.f, st, nullptr, true);
+                mmq_run(w.iq_down, nullptr, x.mlp, E, false);
+            } else {
+                bf16_to_q8_1(x.act, rows, E, x.iq_q8, st);
+                bk::iq_mmvq(w.iq_gate_ff.type, w.iq_gate_ff.w, x.iq_q8, x.iq_gate, (int) E, g_.n_ff, rows, st);
+                bk::iq_mmvq(w.iq_up.type, w.iq_up.w, x.iq_q8, x.iq_up, (int) E, g_.n_ff, rows, st);
+                swiglu_to_q8_1(x.iq_gate, x.iq_up, rows, g_.n_ff, x.iq_q8, st);
+                bk::iq_mmvq(w.iq_down.type, w.iq_down.w, x.iq_q8, x.mlp, g_.n_ff, (int) E, rows, st);
+            }
+        } else {
         if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
         else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
         Prep p;
@@ -215,6 +357,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             wg::gemm(c, x.act, rows, x.ws, st);
             if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
             else product(x, w.down, x.mlp, E, rows, x.act_h, st);
+        }
         }
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;

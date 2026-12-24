@@ -6,6 +6,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -352,6 +353,137 @@ void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mul
     if (rows <= 0) return;
     bk::launch_pdl(softcap_kernel, dim3(64, (unsigned) rows), dim3(256), 0, (cudaStream_t) stream, in, ld_in, n, mult, cap, out);
     check("softcap_rows");
+}
+
+namespace {
+
+__device__ __forceinline__ float bf16_to_f32(uint16_t b) {
+    return __uint_as_float((uint32_t) b << 16);
+}
+
+// 36-byte llama.cpp block_q8_1: half2(d, s) + int8_t qs[32].
+struct alignas(4) Q8_1Out {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(Q8_1Out) == 36, "block_q8_1 size mismatch");
+
+__global__ void __launch_bounds__(kThreads) rms_norm_inplace_kernel(float* __restrict__ x, int width, float eps) {
+    const int r = blockIdx.x;
+    float* row = x + (size_t) r * width;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        const float v = row[i];
+        ss += v * v;
+    }
+    const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
+    for (int i = threadIdx.x; i < width; i += kThreads) row[i] *= inv;
+}
+
+// One warp per 32-element block_q8_1.
+__global__ void bf16_to_q8_1_kernel(const uint16_t* __restrict__ x, int64_t n_blocks, Q8_1Out* __restrict__ y) {
+    const int64_t b = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (b >= n_blocks) return;
+    const int lane = threadIdx.x & 31;
+    const float v = bf16_to_f32(x[b * 32 + lane]);
+    float amax = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    const float d = amax / 127.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    const int8_t q = (int8_t) __float2int_rn(v * id);
+    int sumi = q;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sumi += __shfl_xor_sync(0xFFFFFFFFu, sumi, off);
+    y[b].qs[lane] = q;
+    if (lane == 0) y[b].ds = __floats2half2_rn(d, d * (float) sumi);
+}
+
+__global__ void swiglu_to_q8_1_kernel(const float* __restrict__ g, const float* __restrict__ u,
+                                      int64_t n_blocks, Q8_1Out* __restrict__ y) {
+    const int64_t b = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (b >= n_blocks) return;
+    const int lane = threadIdx.x & 31;
+    const int64_t idx = b * 32 + lane;
+    const float gv = g[idx];
+    const float v = (gv / (1.0f + expf(-gv))) * u[idx];
+    float amax = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    const float d = amax / 127.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    const int8_t q = (int8_t) __float2int_rn(v * id);
+    int sumi = q;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sumi += __shfl_xor_sync(0xFFFFFFFFu, sumi, off);
+    y[b].qs[lane] = q;
+    if (lane == 0) y[b].ds = __floats2half2_rn(d, d * (float) sumi);
+}
+
+__global__ void fill_iota_kernel(int32_t* __restrict__ dst, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = i;
+}
+
+__global__ void bf16_to_f32_rows_kernel(const uint16_t* __restrict__ x, float* __restrict__ y, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = bf16_to_f32(x[i]);
+}
+
+__global__ void fill_bounds_kernel(int32_t* __restrict__ dst, int rows) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        dst[0] = 0;
+        dst[1] = rows;
+    }
+}
+
+}  // namespace
+
+void rms_norm_inplace(float* x, int rows, int width, float eps, void* stream) {
+    if (rows <= 0) return;
+    bk::launch_pdl(rms_norm_inplace_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, x, width, eps);
+    check("rms_norm_inplace");
+}
+
+void bf16_to_q8_1(const void* x_bf16, int rows, int width, void* y_q8_1, void* stream) {
+    if (rows <= 0) return;
+    if (width % 32) throw std::invalid_argument("museglimmer bf16_to_q8_1: width not a multiple of 32");
+    const int64_t nb = (int64_t) rows * (width / 32);
+    const unsigned threads = 256, blocks = (unsigned) ((nb * 32 + threads - 1) / threads);
+    bf16_to_q8_1_kernel<<<blocks, threads, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint16_t*>(x_bf16), nb, static_cast<Q8_1Out*>(y_q8_1));
+    check("bf16_to_q8_1");
+}
+
+void swiglu_to_q8_1(const float* gate, const float* up, int rows, int width, void* y_q8_1, void* stream) {
+    if (rows <= 0) return;
+    if (width % 32) throw std::invalid_argument("museglimmer swiglu_to_q8_1: width not a multiple of 32");
+    const int64_t nb = (int64_t) rows * (width / 32);
+    const unsigned threads = 256, blocks = (unsigned) ((nb * 32 + threads - 1) / threads);
+    swiglu_to_q8_1_kernel<<<blocks, threads, 0, (cudaStream_t) stream>>>(
+        gate, up, nb, static_cast<Q8_1Out*>(y_q8_1));
+    check("swiglu_to_q8_1");
+}
+
+void fill_iota(int32_t* dst, int n, void* stream) {
+    if (n <= 0) return;
+    const unsigned threads = 256, blocks = (unsigned) ((n + threads - 1) / threads);
+    fill_iota_kernel<<<blocks, threads, 0, (cudaStream_t) stream>>>(dst, n);
+    check("fill_iota");
+}
+
+void bf16_to_f32_rows(const void* x_bf16, int rows, int width, float* y_f32, void* stream) {
+    const int64_t n = (int64_t) rows * width;
+    if (n <= 0) return;
+    const unsigned threads = 256, blocks = (unsigned) ((n + threads - 1) / threads);
+    bf16_to_f32_rows_kernel<<<blocks, threads, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint16_t*>(x_bf16), y_f32, n);
+    check("bf16_to_f32_rows");
+}
+
+void fill_bounds(int32_t* dst, int rows, void* stream) {
+    fill_bounds_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(dst, rows);
+    check("fill_bounds");
 }
 
 }  // namespace basalt::models::museglimmer

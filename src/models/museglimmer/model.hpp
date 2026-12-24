@@ -8,6 +8,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -32,7 +33,7 @@ constexpr int kChunk = 2048;
 /// The neural block and the attention scratch keep their own widths.
 constexpr int kLookupRows = kBatchRows;
 inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
-    const bool nvfp4 = !pack.has_stq && !pack.mx8;   // an STQ or 8-bit pack keeps the block width
+    const bool nvfp4 = !pack.has_stq && !pack.mx8 && !pack.has_iq;   // an STQ, 8-bit or IQ pack keeps the block width
     return req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows && nvfp4 && !split
                ? kLookupRows : kRows;
 }
@@ -58,6 +59,14 @@ struct Mat {
     int64_t rows = 0, K = 0;
 };
 
+/// A raw GGUF dense matrix [rows][K] of `type` on the device (or mapped host RAM for `token_embd`).
+struct IqMat {
+    const uint8_t* w = nullptr;
+    int type = -1;
+    int64_t rows = 0, K = 0;
+    uint64_t bytes = 0;
+};
+
 struct LayerWeights {
     LayerShape sh;
     RopeTab rope;                         ///< the layer kind's rotary tables (a global layer's rotate nothing)
@@ -67,6 +76,7 @@ struct LayerWeights {
     Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
     Mat gate_up;                          ///< an 8-bit pack's MLP input matrices as one: gate's n_ff rows, then up's
     StqMat stq_qgkv, stq_o, stq_gate, stq_up, stq_down;   ///< non-null blob when that projection is STQ_PAIR1
+    IqMat iq_q, iq_gate, iq_k, iq_v, iq_o, iq_gate_ff, iq_up, iq_down;   ///< non-null w for hybrid GGUF packs
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;
@@ -96,6 +106,8 @@ public:
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
     const Mat& embedding() const { return embd_; }            ///< [vocab_rows][n_embd], NVFP4 or MXFP8 (Pack::mx8)
     const Mat& head() const { return head_; }                 ///< [vocab_rows][n_embd], the same
+    const IqMat& iq_embedding() const { return iq_embd_; }    ///< BF16 mapped host RAM (has_iq)
+    const IqMat& iq_head() const { return iq_head_; }         ///< GGUF i-quant device (has_iq)
     const float* output_norm() const { return output_norm_; }
     KvType kv_type() const { return kv_; }
     /// The format layer `l`'s cells take (kernels.hpp layer_kv: --kv nvfp4 keeps the window layers fp16).
@@ -135,6 +147,8 @@ private:
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);
     bool mx8_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    bool iq_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, IqMat& m, std::string& err);
+    bool iq_ram_embd(const std::string& name, int64_t rows, int64_t K, IqMat& m, std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
@@ -160,6 +174,8 @@ private:
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
+    IqMat iq_embd_, iq_head_;
+    void* iq_embd_host_ = nullptr;           ///< pinned+mapped host BF16 token_embd (cudaFreeHost)
     std::unique_ptr<DraftWeights> draft_;
     float* output_norm_ = nullptr;
     std::vector<RopeTab> rope_swa_;          ///< per card
@@ -187,6 +203,12 @@ private:
 /// (the drafter's anchor and mask rows): embed_rows, or embed_rows_mx8 over an 8-bit pack's table.
 inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int rows, float* out, void* stream, bool norm = true) {
     const Geometry& g = m.geo();
+    if (m.pack().has_iq) {
+        const IqMat& em = m.iq_embedding();
+        basalt::kernels::iq_embed_rows(em.type, em.w, basalt::kernels::iq_row_bytes(em.type, g.n_embd), tokens, rows, g.n_embd, out, stream);
+        if (norm) rms_norm_inplace(out, rows, g.n_embd, g.rms_eps, stream);
+        return;
+    }
     const Mat& em = m.embedding();
     if (m.pack().mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
     else embed_rows(em.w, em.scale, em.rows, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
@@ -205,7 +227,7 @@ constexpr uint64_t kSessionOwn = 16ull << 20;
 constexpr uint64_t kSessionGraphs = 48ull << 20;
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq = false,
-                      bool mx8 = false, int rows = kRows);
+                      bool mx8 = false, int rows = kRows, bool has_iq = false);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
@@ -228,7 +250,7 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
                                   int l0 = 0, int l1 = -1, bool main = true);
 /// [split] A later card's device bytes beside its layers and pool: its forward scratch (no head) and its prompt path's
 /// buffers (session.cpp).
-uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false, bool mx8 = false);
+uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false, bool mx8 = false, bool has_iq = false);
 /// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored (model.cpp).
 uint64_t drafter_card_bytes(const Pack& pack);
 /// The split-K workspace of the decode window's products (floats of partial sums, tickets): the text model's NVFP4

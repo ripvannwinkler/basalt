@@ -229,5 +229,17 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// out[r][i] = cap * tanh(in[r][i] * mult / cap) for i < n: the head's rows (`ld_in` apart, its padding rows left out)
 /// into the logits (`n` apart).
 void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream);
+/// Weightless RMSNorm in place on [rows][width] fp32 rows (used after iq_embed_rows on the target path).
+void rms_norm_inplace(float* x, int rows, int width, float eps, void* stream);
+/// Quantize [rows][width] BF16 rows (window_gemm pack layout) straight to llama.cpp block_q8_1 blocks (width % 32 == 0).
+void bf16_to_q8_1(const void* x_bf16, int rows, int width, void* y_q8_1, void* stream);
+/// Compute silu(gate) * up from two [rows][width] fp32 matrices and write block_q8_1 blocks directly (width % 32 == 0).
+void swiglu_to_q8_1(const float* gate, const float* up, int rows, int width, void* y_q8_1, void* stream);
+/// Write identity int32 table [0, 1, ..., n-1] for single-matrix MMQ prefill calls.
+void fill_iota(int32_t* dst, int n, void* stream);
+/// Convert [rows][width] BF16 rows to FP32.
+void bf16_to_f32_rows(const void* x_bf16, int rows, int width, float* y_f32, void* stream);
+/// Write {0, rows} int32 bounds on device (no H2D copy inside CUDA graphs).
+void fill_bounds(int32_t* dst, int rows, void* stream);
 
 }  // namespace basalt::models::museglimmer

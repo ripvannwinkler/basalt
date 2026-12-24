@@ -73,6 +73,7 @@ struct Pack {
     std::map<std::string, TensorRef> tensors;
     bool has_stq = false;            ///< at least one STQ_PAIR1 tensor in the `stq` section
     bool mx8 = false;                ///< an 8-bit pack: the text matrices are MXFP8 (text_table, from the embedding's type)
+    bool has_iq = false;             ///< hybrid GGUF i-quant dense text pack (separate q/gate/k/v, BF16 RAM token_embd)
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);

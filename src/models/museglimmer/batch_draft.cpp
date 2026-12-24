@@ -5,6 +5,7 @@
 // draft_begin, which walks the block's best-first tree for a solo window (tree_window).
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/session_internal.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 
 namespace basalt::models::museglimmer {
 
@@ -103,8 +104,14 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             auto* packed = static_cast<uint16_t*>(combine ? d.dact : d.act);
             wg::norm_pack(rows, w.norm, dg.eps, E, limit - start, packed + (size_t) (start - base) * E, nullptr, s);
             if (combine && end < act.size()) continue;
-            const Mat& hm = m_.head();
-            product(sh, hm, sh.hraw, hm.rows, Rh, packed, s);
+            if (m_.pack().has_iq) {
+                const IqMat& hm = m_.iq_head();
+                bf16_to_q8_1(packed, Rh, E, sh.iq_q8, s);
+                bk::iq_mmvq(hm.type, hm.w, sh.iq_q8, sh.hraw, (int) E, (int) hm.rows, Rh, s);
+            } else {
+                const Mat& hm = m_.head();
+                product(sh, hm, sh.hraw, hm.rows, Rh, packed, s);
+            }
             // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
             // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
             // the selector's walk weighs the logprobs' spread: the plain rows accept about a third more drafts); the

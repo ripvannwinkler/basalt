@@ -7,6 +7,9 @@ namespace basalt::models::museglimmer {
 
 Shared::~Shared() {
     if (draft_done) cudaEventDestroy(draft_done);
+    if (iq_fork) cudaEventDestroy(iq_fork);
+    for (cudaEvent_t e : iq_join) if (e) cudaEventDestroy(e);
+    for (cudaStream_t s : iq_st) if (s) cudaStreamDestroy(s);
     for (void* p : bufs) cudaFree(p);
 }
 
@@ -17,7 +20,7 @@ namespace {
 // later card runs no head).
 template <class A>
 void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool head = true, bool drafter = false, bool has_stq = false,
-                bool mx8 = false) {
+                bool mx8 = false, bool has_iq = false) {
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xn = f(R * E);
@@ -50,6 +53,17 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
         void* p = a(stq_decode_scratch_bytes((int) R, max_k, max_out));
         stq_decode_scratch_init(s.stq, p, (int) R, max_k, max_out);
     }
+    if (has_iq) {
+        const int64_t max_k = std::max<int64_t>(std::max(E, qd), g.n_ff);
+        s.iq_q8 = a((size_t) R * (size_t) (max_k / 32) * 36);
+        s.iq_gate = f(R * g.n_ff);
+        s.iq_up = f(R * g.n_ff);
+        s.iq_xq_stride = (basalt::prefill::mmq::q8_bytes(R, max_k) + 255) & ~(size_t) 255;
+        s.iq_xq = a(3 * s.iq_xq_stride);
+        s.iq_f32 = f(R * std::max<int64_t>(E, qd));
+        s.iq_ids = (int32_t*) a((size_t) R * 4);
+        s.iq_bounds = (int32_t*) a(2 * 4);
+    }
 }
 
 // A session's own buffers beside the pool: the picks and the logprobs' rows; with a drafter, its drafts (its rings are in
@@ -81,10 +95,10 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     };
     {
         Shared s;
-        lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions > 1, count, true, use_draft, pack.has_stq, pack.mx8);
-        if (sessions > 1) lay_shared(s, g, kRows, false, count, true, use_draft, pack.has_stq, pack.mx8);   // the side scratch
+        lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions > 1, count, true, use_draft, pack.has_stq, pack.mx8, pack.has_iq);
+        if (sessions > 1) lay_shared(s, g, kRows, false, count, true, use_draft, pack.has_stq, pack.mx8, pack.has_iq);   // the side scratch
     }
-    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, kv != KvType::F16 ? context : 0, pack.mx8));
+    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, kv != KvType::F16 ? context : 0, pack.mx8, pack.has_iq));
     int32_t* pick = nullptr;
     float* lp = nullptr;
     DraftState ds;
@@ -92,7 +106,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     return sum;
 }
 
-uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq, bool mx8) {
+uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq, bool mx8, bool has_iq) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -100,8 +114,8 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
         return mark;
     };
     Shared s;
-    lay_shared(s, g, window_rows(sessions), false, count, false, false, has_stq, mx8);
-    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq, 0, mx8));
+    lay_shared(s, g, window_rows(sessions), false, count, false, false, has_stq, mx8, has_iq);
+    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq, 0, mx8, has_iq));
 }
 
 bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head) {
@@ -116,7 +130,16 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
         bufs.push_back(p);
         return p;
     };
-    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.has_drafter(), m.pack().has_stq, m.pack().mx8);
+    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.has_drafter(), m.pack().has_stq, m.pack().mx8, m.pack().has_iq);
+    if (ok && m.pack().has_iq) {
+        iq_mmq = std::make_unique<basalt::prefill::mmq::Context>();
+        for (int i = 0; i < 3 && ok; ++i) {
+            iq_mmq_aux[i] = std::make_unique<basalt::prefill::mmq::Context>();
+            if (cudaStreamCreateWithFlags(&iq_st[i], cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&iq_join[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
+        }
+        if (ok && cudaEventCreateWithFlags(&iq_fork, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    }
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {

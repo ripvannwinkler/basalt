@@ -67,6 +67,18 @@ struct Shared {
     float* mx_gu = nullptr;                                              // the MLP's gate and up rows [2][R][n_ff]
     wg::Workspace ws;                                                    // the products' split-K sums
     StqDecodeScratch stq;                                                // dense STQ decode scratch (when pack.has_stq)
+    void* iq_q8 = nullptr;                                               // q8_1 rows for iq_mmvq (when pack.has_iq)
+    float* iq_gate = nullptr;                                            // [R][n_ff] gate output (when pack.has_iq)
+    float* iq_up = nullptr;                                              // [R][n_ff] up output (when pack.has_iq)
+    void* iq_xq = nullptr;                                               // MMQ q8_1 rows: 3 ds_layout slots (D4, DS4, D2S6)
+    size_t iq_xq_stride = 0;                                             // bytes per ds_layout slot
+    float* iq_f32 = nullptr;                                             // [R][max(E, qd)] fp32 temp for MMQ verify
+    int32_t* iq_ids = nullptr;                                           // [R] identity table for MMQ verify
+    int32_t* iq_bounds = nullptr;                                        // [2] {0, rows} for MMQ verify
+    std::unique_ptr<basalt::prefill::mmq::Context> iq_mmq;               // MMQ context (branch 0 / main)
+    std::unique_ptr<basalt::prefill::mmq::Context> iq_mmq_aux[3];        // MMQ contexts for parallel q/gate/k/v
+    cudaStream_t iq_st[3] = {};                                          // aux streams for parallel MMQ verify
+    cudaEvent_t iq_fork = nullptr, iq_join[3] = {};                      // fork/join events (graph-captured)
     float* attn_scr = nullptr;
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
     float* blog = nullptr;                                               // a batch's logits [R][V]

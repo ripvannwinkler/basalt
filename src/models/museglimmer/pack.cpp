@@ -226,6 +226,10 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
     }
+    if (p.tensors.count("blk.0.attn_q.weight") && p.tensors.count("token_embd.weight") &&
+        p.tensors.at("token_embd.weight").type == 30) {
+        p.has_iq = true;
+    }
     return true;
 }
 
