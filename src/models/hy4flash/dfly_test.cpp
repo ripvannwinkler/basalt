@@ -136,6 +136,9 @@ void test_logit_correction_record() {
     }
     CHECK(q4_count == 5 * p.dims.layers);
     CHECK(!parse(meta_text(tensors, "\"logit_correction_rank\":64,\"vocab_size\":120832,"), p, err));
+    CHECK(!parse(meta_text(tensors, "\"logit_correction_rank\":128,\"vocab_size\":100000,"), p, err));
+    CHECK(parse(meta_text(tensors, "\"logit_correction_rank\":128,"), p, err) && p.dims.lc_rank == 128 && p.dims.vocab == 0 &&
+          dfly_check_shapes(p.tensors, p.dims, err));   // pre-merge packs omit vocab_size: the geometry fills it
     CHECK(parse(meta_text(tensors), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
     for (const char* name : {"mtp_fusion.gate2", "logit_correction.slot_scale", "confidence_head.proj.weight",
                              "logit_correction.out_proj.weight"}) {

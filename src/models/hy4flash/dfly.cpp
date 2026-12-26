@@ -136,12 +136,12 @@ model::Result dfly_plan(const Pack& pack, core::LoadPlan& reads, int file, int d
     const Geometry& g = pack.geo;
     DflyPack dp;
     std::string err;
-    if (!parse_dfly_meta(*meta, sec->offset, dp, err) || !dfly_check_shapes(dp.tensors, dp.dims, err))
-        return {model::Status::Error, "hy4flash: " + err};
+    if (!parse_dfly_meta(*meta, sec->offset, dp, err)) return {model::Status::Error, "hy4flash: " + err};
     DflyDims& d = dp.dims;
-    if (d.lc_rank && d.vocab != g.n_vocab)
+    if (d.lc_rank && d.vocab && d.vocab != g.n_vocab)
         return {model::Status::Error, "hy4flash: logit correction vocabulary differs from the target"};
-    d.vocab = g.n_vocab;
+    d.vocab = g.n_vocab;   // also when the pack's record omits vocab_size: the shape check sizes out_proj
+    if (!dfly_check_shapes(dp.tensors, d, err)) return {model::Status::Error, "hy4flash: " + err};
     d.rms_eps = g.rms_eps;
     d.rope_base = g.rope_base;
     if (d.E != g.n_embd || d.mask_id >= g.n_vocab || d.topk != g.idx_top_k)
@@ -209,8 +209,12 @@ bool dfly_weight_bytes(const Pack& pack, uint64_t& bytes, std::string& err) {
     DflyPack dp;
     if (!parse_dfly_meta(*meta, sec->offset, dp, err)) return false;
     DflyDims d = dp.dims;
-    if (!dfly_check_shapes(dp.tensors, d, err)) return false;   // the widths come from the tensors: without them every spec would count 0
+    if (d.lc_rank && d.vocab && d.vocab != pack.geo.n_vocab) {
+        err = "hy4flash: logit correction vocabulary differs from the target";
+        return false;
+    }
     d.vocab = pack.geo.n_vocab;
+    if (!dfly_check_shapes(dp.tensors, d, err)) return false;   // the widths come from the tensors: without them every spec would count 0
     bytes = d.lc_rank ? 0 : bk::q80_screen_bytes(d.E, d.vocab);
     for (const DflySpec& s : dfly_specs(d)) {
         if ((s.q8 || s.q4) && (s.shape.size() != 2 || s.shape[1] % 32 != 0)) {

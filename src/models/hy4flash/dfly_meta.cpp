@@ -35,12 +35,13 @@ bool parse_dfly_meta(const Json& d, uint64_t section_offset, DflyPack& out, std:
     DflyDims& m = out.dims;
     m.layers = (int) num("layers", 0);
     if (d.get("logit_correction_rank")) {
-        if (num("logit_correction_rank", 0) != 128 || num("vocab_size", 0) != 120832 || m.layers != 5) {
+        const Json* vs = d.get("vocab_size");   // absent in packs converted before upstream's DFly2.1 record
+        if (num("logit_correction_rank", 0) != 128 || (vs && num("vocab_size", 0) != 120832) || m.layers != 5) {
             err = "meta.dfly2: unsupported Hy4.1 logit correction dimensions";
             return false;
         }
         m.lc_rank = 128;
-        m.vocab = 120832;
+        m.vocab = vs ? 120832 : 0;   // 0: take the target geometry's vocabulary in dfly_plan
     }
     m.mask_id = (int) num("mask_token_id", -1);
     m.topk = (int) num("target_index_topk", 2048);
@@ -151,6 +152,14 @@ bool dfly_check_shapes(const std::map<std::string, DflyTensor>& tensors, DflyDim
     if (d.lc_rank && (d.E != 3072 || d.hc_ffn != 3072 || d.q_lora != 1024 || d.heads != 32 || d.ffn != 9216)) {
         err = "dfly: unexpected Hy4.1 drafter geometry";
         return false;
+    }
+    if (d.lc_rank && d.vocab == 0) {   // a record without vocab_size: out_proj's rows are the vocabulary
+        const auto* lo = shape("logit_correction.out_proj.weight");
+        if (!lo || lo->size() != 2 || (*lo)[0] == 0) {
+            err = "dfly: no logit_correction.out_proj.weight to size the vocabulary from";
+            return false;
+        }
+        d.vocab = (int) (*lo)[0];
     }
     for (const DflySpec& s : dfly_specs(d)) {
         auto it = tensors.find(s.name);
