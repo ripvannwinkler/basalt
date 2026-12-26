@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
 #include <map>
 #include <random>
 #include <string>
@@ -150,6 +151,43 @@ double max_rel(const std::vector<float>& got, const std::vector<double>& want) {
 
 // ---- the kernels ---------------------------------------------------------------------------------------------------------
 
+// A hot gather into the drafter's FP16 scratch. Count logical input and output bytes, including the cell map.
+template <typename T>
+void bench_gather(const std::vector<T>& sample, KvRow format) {
+    constexpr int n = 8192, calls = 100;
+    const int stride = kv_row_bytes(format);
+    std::vector<T> rows((size_t) n * stride / sizeof(T));
+    for (size_t i = 0; i < rows.size(); ++i) rows[i] = sample[i % sample.size()];
+    std::vector<int32_t> cells(n);
+    for (int i = 0; i < n; ++i) cells[i] = (i * 73) % n;
+    T* src = upload(rows);
+    int32_t* map = upload(cells);
+    uint16_t* out = nullptr;
+    CHECK(cudaMalloc(&out, (size_t) n * kDflyRowWidth * sizeof(*out)) == cudaSuccess);
+    cudaEvent_t start{}, end{};
+    CHECK(cudaEventCreate(&start) == cudaSuccess);
+    CHECK(cudaEventCreate(&end) == cudaSuccess);
+    const auto gather = [&] {
+        if constexpr (std::is_same_v<T, uint8_t>) dfly_gather_packed(src, map, n, format, out, nullptr);
+        else dfly_gather_rows(src, map, n, kDflyRowWidth, out, nullptr);
+    };
+    gather();
+    CHECK(cudaEventRecord(start) == cudaSuccess);
+    for (int i = 0; i < calls; ++i) gather();
+    CHECK(cudaEventRecord(end) == cudaSuccess);
+    CHECK(cudaEventSynchronize(end) == cudaSuccess);
+    float ms = 0;
+    CHECK(cudaEventElapsedTime(&ms, start, end) == cudaSuccess && ms > 0);
+    const double us = ms * 1000.0 / calls;
+    const size_t bytes = n * (stride + sizeof(*map) + kDflyRowWidth * sizeof(*out));
+    if (us > 0) std::printf("gather %s %d selected rows: %.2f us, %.1f logical GB/s\n", kv_row_name(format), n, us, bytes / us / 1e3);
+    cudaEventDestroy(start);
+    cudaEventDestroy(end);
+    cudaFree(out);
+    cudaFree(map);
+    cudaFree(src);
+}
+
 void test_kernels() {
     for (int H : {3, 32})
     for (int rows : {1, 3, 6, 8}) {
@@ -229,7 +267,27 @@ void test_kernels() {
     dfly_gather_rows(dc, nullptr, 20, kDflyRowWidth, dout, nullptr);
     got = download(dout, 20 * kDflyRowWidth);
     CHECK(std::equal(got.begin(), got.end(), cache.begin()));
-    {   // --kv fp8: rows written by mla_prepare, gathered and decoded to BF16 exactly
+    bench_gather(cache, KvRow::Fp16);
+    {
+        std::vector<float> rows(cache.size());
+        std::vector<uint16_t> want(rows.size());
+        for (size_t i = 0; i < rows.size(); ++i) {
+            rows[i] = ((int) i - 7319) / 2113.f;
+            want[i] = to_f16(rows[i]);
+        }
+        float* src = upload(rows);
+        dfly_gather_rows(src, nullptr, 50, kDflyRowWidth, dout, nullptr);
+        CHECK(download(dout, want.size()) == want);
+        dfly_gather_rows(src, dcells, 5, kDflyRowWidth, dout, nullptr);
+        got = download(dout, 5 * kDflyRowWidth);
+        for (int j = 0; j < 5; ++j) {
+            const auto first = want.begin() + cells[(size_t) j] * kDflyRowWidth;
+            CHECK(std::equal(first, first + kDflyRowWidth, got.begin() + j * kDflyRowWidth));
+        }
+        bench_gather(rows, KvRow::F32);
+        cudaFree(src);
+    }
+    {   // Compare decoded target rows with an independent unpack to fp16.
         const int n8 = 50;
         MlaArgs a;
         std::vector<float> q((size_t) n8 * a.heads * 256), qa((size_t) n8 * a.heads * kDflyRank), kv((size_t) n8 * kDflyRowWidth), nw(kDflyRank);
@@ -239,38 +297,61 @@ void test_kernels() {
         for (float& x : nw) x = 1.f + gauss(0.5f);
         float *dq = upload(q), *dqa = upload(qa), *dkv = upload(kv), *dnw = upload(nw), *dqc = nullptr;
         cudaMalloc(&dqc, (size_t) n8 * a.heads * kDflyRowWidth * 4);
-        uint8_t* d8 = nullptr;
-        cudaMalloc(&d8, (size_t) n8 * kFp8RowBytes);
-        mla_prepare(dq, dqa, dkv, dnw, a, 0, n8, 0, dqc, d8, nullptr);
-        std::vector<uint8_t> rows8 = download(d8, (size_t) n8 * kFp8RowBytes);
-        dfly_gather_rows_fp8(d8, dcells, 5, dout, nullptr);
-        got = download(dout, 5 * kDflyRowWidth);
-        bool exact = true;
-        for (int j = 0; j < 5; ++j) {
-            const uint8_t* row = &rows8[(size_t) cells[(size_t) j] * kFp8RowBytes];
-            float sc[4];
-            std::memcpy(sc, row + kDflyRank, sizeof sc);
-            for (int c = 0; c < kDflyRowWidth; ++c) {
-                uint16_t want;
-                if (c < kDflyRank) {
-                    const uint8_t b = row[c];
-                    const int e = (b >> 3) & 15, m = b & 7;
-                    double v = e ? std::ldexp(1.0 + m / 8.0, e - 7) : std::ldexp((double) m, -9);
-                    v = ((b & 0x80) ? -v : v) * sc[c >> 7];
-                    const float f = (float) v;
-                    exact = exact && from_f16(to_f16(f)) == f;
-                    want = to_f16(f);
-                } else {
-                    uint16_t b;
-                    std::memcpy(&b, row + kDflyRank + 16 + 2 * (c - kDflyRank), 2);
-                    want = to_f16(from_bf16(b));
+        const auto e4m3 = [](uint8_t b) {
+            const int e = (b >> 3) & 15, m = b & 7;
+            const float v = e ? std::ldexp(1.f + m / 8.f, e - 7) : std::ldexp((float) m, -9);
+            return (b & 0x80) ? -v : v;
+        };
+        for (KvRow format : {KvRow::Fp8, KvRow::Int8, KvRow::Nvfp4}) {
+            a.row = format;
+            const int stride = kv_row_bytes(format);
+            uint8_t* packed = nullptr;
+            cudaMalloc(&packed, (size_t) n8 * stride);
+            // A ring at a multiple of its length gives the same rows as draft scratch at a large rotary offset.
+            constexpr int pos = 20000 * n8;
+            a.block_local = false;
+            mla_prepare(dq, dqa, dkv, dnw, a, pos, n8, n8, dqc, packed, nullptr);
+            const auto rows = download(packed, (size_t) n8 * stride);
+            cudaMemset(packed, 0, (size_t) n8 * stride);
+            a.block_local = true;
+            mla_prepare(dq, dqa, dkv, dnw, a, pos, n8, 0, dqc, packed, nullptr);
+            CHECK(download(packed, (size_t) n8 * stride) == rows);
+            std::vector<uint16_t> want((size_t) n8 * kDflyRowWidth);
+            for (int j = 0; j < n8; ++j) {
+                const uint8_t* row = rows.data() + (size_t) j * stride;
+                for (int c = 0; c < kDflyRowWidth; ++c) {
+                    float f;
+                    if (c >= kDflyRank) {
+                        uint16_t b;
+                        std::memcpy(&b, row + stride - 2 * (kDflyRowWidth - c), 2);
+                        f = from_bf16(b);
+                    } else if (format == KvRow::Nvfp4) {
+                        constexpr float mag[] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+                        const int code = (row[c / 2] >> (4 * (c % 2))) & 15;
+                        f = ((code & 8) ? -mag[code & 7] : mag[code & 7]) * e4m3(row[256 + c / 16]);
+                    } else {
+                        const bool fp8 = format == KvRow::Fp8;
+                        float scale;
+                        std::memcpy(&scale, row + kDflyRank + sizeof(float) * (c / (fp8 ? 128 : 32)), sizeof(float));
+                        f = (fp8 ? e4m3(row[c]) : (float) (int8_t) row[c]) * scale;
+                        if (fp8) CHECK(from_f16(to_f16(f)) == f);
+                    }
+                    want[(size_t) j * kDflyRowWidth + c] = to_f16(f);
                 }
-                exact = exact && got[(size_t) j * kDflyRowWidth + c] == want;
             }
+            dfly_gather_packed(packed, nullptr, n8, format, dout, nullptr);
+            CHECK(download(dout, want.size()) == want);
+            dfly_gather_packed(packed, dcells, 5, format, dout, nullptr);
+            got = download(dout, 5 * kDflyRowWidth);
+            for (int j = 0; j < 5; ++j) {
+                const auto first = want.begin() + cells[(size_t) j] * kDflyRowWidth;
+                CHECK(std::equal(first, first + kDflyRowWidth, got.begin() + j * kDflyRowWidth));
+            }
+            std::printf("gather %s rows: checked contiguous and selected rows\n", kv_row_name(format));
+            bench_gather(rows, format);
+            cudaFree(packed);
         }
-        std::printf("gather fp8 rows: %s\n", exact ? "exact" : "FAIL");
-        CHECK(exact);
-        cudaFree(dq); cudaFree(dqa); cudaFree(dkv); cudaFree(dnw); cudaFree(dqc); cudaFree(d8);
+        cudaFree(dq); cudaFree(dqa); cudaFree(dkv); cudaFree(dnw); cudaFree(dqc);
     }
     std::vector<float> gotf;
     std::vector<float> a(300), b(300), g(300);
@@ -486,8 +567,10 @@ void test_screen_miss() {
     cudaFree(did); cudaFree(dact); cudaFree(dhead);
 }
 
-void test_block() {
+void test_block(bool lc) {
     DflyDims d;
+    if (lc) d.lc_rank = 128;
+    const std::string c = lc ? "logit_correction." : "hidden_correction.";
     d.layers = 2; d.E = 3072; d.q_lora = 128; d.heads = 8; d.ffn = 192; d.hc_ffn = 96; d.vocab = 300; d.mask_id = 299;
     d.topk = 64; d.rms_eps = 1e-5f; d.rope_base = 1e7f;
     d.kv_layers = {4, 6};
@@ -505,6 +588,9 @@ void test_block() {
             std::vector<float> v((size_t) s.elems());
             const bool sink = s.name.find("sink") != std::string::npos, gate = s.name.find("gate") != std::string::npos || s.name.find("confidence") != std::string::npos;
             for (float& x : v) x = sink ? gauss(1.f) : gate ? gauss(0.3f) : 1.f + gauss(0.1f);
+            // Keep the sigmoid in its active range: weights of L2 norm near 1.
+            if (lc && s.name == "confidence_head.proj.weight")
+                for (float& x : v) x /= 0.3f * std::sqrt((float) v.size());
             basalt::core::device_copy(w.slot(s.name), v.data(), v.size() * 4, cudaMemcpyHostToDevice);
             rf[s.name] = v;
         } else {
@@ -529,7 +615,7 @@ void test_block() {
     void* dhead_q8 = upload(head.q8);
     w.head_q8 = dhead_q8;
     CHECK(w.pack_screen(nullptr, err));
-    const Mat proxy = screen_head(head, w.head_screen);
+    const Mat proxy = lc ? Mat{} : screen_head(head, w.head_screen);
     std::vector<float> embed((size_t) d.vocab * E);
     for (float& x : embed) x = gauss(1.f);
     Ref r2{d, std::move(rm), std::move(rf), embed, head};
@@ -556,41 +642,62 @@ void test_block() {
     DflyRunner::Env env;
     env.w = &w;
     env.sel_cap = sel_cap;
-    env.embed = [&](int32_t t, float* o) { std::memcpy(o, embed.data() + (size_t) t * E, (size_t) E * 4); return t >= 0 && t < d.vocab; };
+    int reads = 0;
+    env.embed = [&](int32_t t, float* o) {
+        if (t < 0 || t >= d.vocab) return false;
+        ++reads;
+        std::memcpy(o, embed.data() + (size_t) t * E, (size_t) E * 4);
+        return true;
+    };
     auto run = DflyRunner::create(env, err);
     cudaStream_t st = nullptr;   // the block pass's MMVQ runs on an explicit stream, as the session's does
     CHECK(cudaStreamCreate(&st) == cudaSuccess);
     CHECK(run != nullptr);
     if (!run) return;
 
-    for (int n : {1, 3, 5}) {
+    for (int n = 1; n <= d.max_drafts(); n += lc ? 1 : 2) {
         const int32_t anchor = 17;
         std::vector<const void*> caches = {dcache[0], dcache[1]};
+        reads = 0;
         const bool began = run->begin(anchor, pos, n, *tap, 0, caches.data(), st, err);
+        CHECK(reads == (n == 1 ? 2 : 1));  // only the first block fetches the mask
         if (!began) std::printf("begin: %s\n", err.c_str());
         CHECK(began);
-        int32_t ids[5];
-        float conf[5];
-        int made = 0;
-        CHECK(run->finish(ids, conf, made, st, err) && made == n);
-        // the same block, ended before draft n - 1 by `need` (asked with each draft's chance before its head): the drafts
-        // before it and every chance asked are the same bits
-        if (n > 1) {
+        int32_t ids[kDflyMaxDrafts];
+        float conf[kDflyMaxDrafts];
+        int made = 0, issued = 0;
+        const auto on_row = [&](int j, int32_t token) {
+            ++issued;
+            CHECK(j == issued && j < n && token == ids[j - 1]);
+        };
+        reads = 0;
+        CHECK(run->finish(ids, conf, made, st, err, on_row) && made == n);
+        CHECK(issued == n - 1);
+        CHECK(reads == n - 1);  // the anchor embedding is already on the device
+        // End before the last pick, including rejection of the first slot for a one-row block.
+        // The accepted prefix and all requested confidence values must be bit-identical.
+        {
             CHECK(run->begin(anchor, pos, n, *tap, 0, caches.data(), st, err));
-            int32_t ids2[5];
-            float conf2[5];
+            int32_t ids2[kDflyMaxDrafts];
+            ids2[n - 1] = -1;
+            float conf2[kDflyMaxDrafts];
             int asked = 0, made2 = 0;
+            issued = 0;
             const auto need = [&](const float* c, int j) {
                 CHECK(c == conf2 && j == asked);
+                // Draft j-1 is known before the decision on j, even if j is rejected.
+                CHECK(issued == j);
                 ++asked;
                 return j < n - 1;
             };
-            CHECK(run->finish(ids2, conf2, made2, st, err, nullptr, need) && made2 == n - 1 && asked == n);
+            CHECK(run->finish(ids2, conf2, made2, st, err, on_row, need) && made2 == n - 1 && asked == n);
+            CHECK(issued == n - 1);
+            CHECK(ids2[n - 1] == -1);
             CHECK(std::equal(ids, ids + n - 1, ids2) && std::memcmp(conf, conf2, sizeof(float) * (size_t) n) == 0);
         }
 
         // the reference: the same equations in double
-        const int R = n + 1;
+        const int R = lc ? n : n + 1;
         std::vector<std::vector<double>> X((size_t) R, std::vector<double>((size_t) E));
         {
             std::vector<double> e(E), hn(E), cat;
@@ -603,6 +710,10 @@ void test_block() {
             for (int i = 0; i < E; ++i) X[0][(size_t) i] = e[(size_t) i] + r2.f["mtp_fusion.gate"][(size_t) i] * fused[(size_t) i];
             for (int r = 1; r < R; ++r)
                 for (int i = 0; i < E; ++i) X[(size_t) r][(size_t) i] = embed[(size_t) d.mask_id * E + i];
+            if (lc)
+                for (int r = 1; r < std::min(R, 3); ++r)
+                    for (int i = 0; i < E; ++i)
+                        X[r][i] += r2.f.at("mtp_fusion.gate" + std::to_string(r))[i] * fused[i];
         }
         for (int l = 0; l < d.layers; ++l) {
             const std::string p = std::to_string(l) + ".";
@@ -684,23 +795,45 @@ void test_block() {
         // the heads, along the device's own tokens
         int32_t prev = anchor;
         double worst_conf = 0;
+        std::vector<float> device_z((size_t) R * E);
+        run->copy_block(device_z.data(), R, st);
         int screen_misses = 0;
         int checked = 0;
         for (int j = 0; j < n; ++j) {
-            const auto z = r2.rms(X[(size_t) j + 1], r2.f["final_norm.weight"]);
+            const int row = lc ? j : j + 1;
+            const auto z = r2.rms(X[row], r2.f["final_norm.weight"]);
+            if (lc) {
+                const auto start = device_z.begin() + row * E;
+                const double err_z = max_rel(std::vector<float>(start, start + E), z);
+                CHECK(err_z < 3e-2);
+            }
             std::vector<double> pe(E);
             for (int i = 0; i < E; ++i) pe[(size_t) i] = embed[(size_t) prev * E + i];
-            auto cat = r2.rms(z, r2.f["hidden_correction.hidden_norm.weight"]);
-            const auto pn = r2.rms(pe, r2.f["hidden_correction.embed_norm.weight"]);
+            auto cat = r2.rms(z, r2.f[c + "hidden_norm.weight"]);
+            const auto pn = r2.rms(pe, r2.f[c + "embed_norm.weight"]);
             cat.insert(cat.end(), pn.begin(), pn.end());
-            const auto gg = r2.mv(r2.m["hidden_correction.gate_proj.weight"], cat), uu = r2.mv(r2.m["hidden_correction.up_proj.weight"], cat);
+            const auto gg = r2.mv(r2.m[c + "gate_proj.weight"], cat), uu = r2.mv(r2.m[c + "up_proj.weight"], cat);
             std::vector<double> hh(gg.size());
             for (size_t i = 0; i < gg.size(); ++i) hh[i] = gg[i] / (1.0 + std::exp(-gg[i])) * uu[i];
-            const auto dn = r2.mv(r2.m["hidden_correction.down_proj.weight"], hh);
-            std::vector<double> hc(E);
-            for (int i = 0; i < E; ++i) hc[(size_t) i] = z[(size_t) i] + dn[(size_t) i];
-            const auto lg = r2.mv(head, hc);
-            const auto candidates = screen_candidates(r2.mv(proxy, hc));
+            const auto dn = r2.mv(r2.m[c + "down_proj.weight"], hh);
+            auto hc = z;
+            std::vector<int> candidates;
+            std::vector<double> lg;
+            if (lc) {
+                auto low = dn;
+                for (double& x : low) x *= r2.f.at("logit_correction.slot_scale")[j];
+                const auto delta = r2.mv(r2.m.at("logit_correction.out_proj.weight"), low);
+                lg = r2.mv(head, z);
+                for (int v = 0; v < d.vocab; ++v) {
+                    lg[v] += delta[v];
+                    candidates.push_back(v);
+                }
+                hc.insert(hc.end(), low.begin(), low.end());
+            } else {
+                for (int i = 0; i < E; ++i) hc[i] += dn[i];
+                lg = r2.mv(head, hc);
+                candidates = screen_candidates(r2.mv(proxy, hc));
+            }
             CHECK(!candidates.empty());
             if (candidates.empty()) break;
             const int full_best = (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
@@ -718,255 +851,15 @@ void test_block() {
                 CHECK(ids[j] == best);
             }
             double craw = r2.f["confidence_head.proj.bias"][0];
-            for (int i = 0; i < E; ++i) craw += (double) r2.f["confidence_head.proj.weight"][(size_t) i] * hc[(size_t) i];
+            for (size_t i = 0; i < hc.size(); ++i) craw += (double) r2.f["confidence_head.proj.weight"][i] * hc[i];
             worst_conf = std::max(worst_conf, std::fabs(conf[j] - 1.0 / (1.0 + std::exp(-craw))));
             prev = ids[j];
         }
-        std::printf("block n=%d: %d of %d screened picks decisive and equal, full argmax absent %d times, "
-                    "confidence differs by %.2e\n", n, checked, n, screen_misses, worst_conf);
+        std::printf("%s n=%d: %d of %d picks decisive and equal, full argmax absent %d times, "
+                    "confidence differs by %.2e\n", lc ? "DFly2.1" : "DFly2", n, checked, n, screen_misses, worst_conf);
         // the products are MMVQ's exactly (one row agrees to 1e-7), but the reference's activations are doubles where the
         // card's are floats, so now and then a value on a q8_1 rounding boundary takes the next code; such flips compound
         // over the block's later rows (7e-4 at three, 1.2e-2 at five). The screened picks must still agree.
-        CHECK(worst_conf < 3e-2);
-        CHECK(checked >= n - 1);
-    }
-    cudaStreamDestroy(st);
-    cudaDeviceSynchronize();
-    CHECK(cudaGetLastError() == cudaSuccess);
-}
-
-// DFly2.1: sample_from_anchor (draft j reads row j of n rows), fusion fuse012 (rows 1 and 2 take gate1 and gate2), logit
-// correction instead of hidden correction (low-rank addition to the full head's logits, slot_scale per draft), and the
-// confidence head over [h, low]. Same synthetic geometry and double reference as test_block.
-void test_block_21() {
-    DflyDims d;
-    d.layers = 2; d.E = 3072; d.q_lora = 128; d.heads = 8; d.ffn = 192; d.hc_ffn = 0; d.vocab = 300; d.mask_id = 299;
-    d.block = 8; d.sample_from_anchor = true; d.fuse012 = true; d.hidden_correction = false; d.logit_correction = true;
-    d.lc_rank = 32; d.lc_ffn = 96; d.lc_slots = 7; d.conf_with_lc = true;
-    d.topk = 64; d.rms_eps = 1e-5f; d.rope_base = 1e7f;
-    d.kv_layers = {4, 6};
-    d.idx_layers = {4, 6};
-    const int E = d.E, H = d.heads, ctx_rows = 200, sel_cap = 256, pos = 120;
-
-    std::map<std::string, Mat> rm;
-    std::map<std::string, std::vector<float>> rf;
-    DflyWeights w;
-    std::string err;
-    CHECK(w.allocate(d, err));
-    for (const DflySpec& s : dfly_specs(d)) {
-        if (s.f32) {
-            std::vector<float> v((size_t) s.elems());
-            const bool sink = s.name.find("sink") != std::string::npos, gate = s.name.find("gate") != std::string::npos || s.name.find("confidence") != std::string::npos;
-            const bool scale = s.name == "logit_correction.slot_scale";
-            for (size_t i = 0; i < v.size(); ++i) v[i] = sink ? gauss(1.f) : scale ? 0.5f + 0.1f * (float) i : gate ? gauss(0.3f) : 1.f + gauss(0.1f);
-            basalt::core::device_copy(w.slot(s.name), v.data(), v.size() * 4, cudaMemcpyHostToDevice);
-            rf[s.name] = v;
-        } else {
-            Mat mat = rand_mat(s.shape[0], s.shape[1], 1.0f / std::sqrt((float) s.shape[1]));
-            if (s.q8) {
-                mat.q8.resize(s.bytes());
-                basalt::core::quantize_bf16_q8_0(mat.bits.data(), mat.bits.size(), mat.q8.data());
-                basalt::core::device_copy(w.slot(s.name), mat.q8.data(), mat.q8.size(), cudaMemcpyHostToDevice);
-            } else if (s.q4) {
-                mat.q4.resize(s.bytes());
-                basalt::core::quantize_bf16_q4_0(mat.bits.data(), mat.bits.size(), mat.q4.data());
-                basalt::core::device_copy(w.slot(s.name), mat.q4.data(), mat.q4.size(), cudaMemcpyHostToDevice);
-            } else {
-                basalt::core::device_copy(w.slot(s.name), mat.bits.data(), mat.bits.size() * 2, cudaMemcpyHostToDevice);
-            }
-            rm[s.name] = std::move(mat);
-        }
-    }
-    Mat head = rand_mat((uint64_t) d.vocab, (uint64_t) E, 2.0f / std::sqrt((float) E));
-    head.q8.resize((size_t) d.vocab * E / 32 * 34);
-    basalt::core::quantize_bf16_q8_0(head.bits.data(), head.bits.size(), head.q8.data());
-    void* dhead_q8 = upload(head.q8);
-    w.head_q8 = dhead_q8;
-    CHECK(w.head_screen == nullptr);   // the logit-corrected head reads the full logits: no 2-bit screen
-    CHECK(w.pack_screen(nullptr, err));
-    std::vector<float> embed((size_t) d.vocab * E);
-    for (float& x : embed) x = gauss(1.f);
-    Ref r2{d, std::move(rm), std::move(rf), embed, head};
-
-    std::vector<std::vector<uint16_t>> cache(2, std::vector<uint16_t>((size_t) ctx_rows * kDflyRowWidth));
-    for (auto& c : cache)
-        for (uint16_t& x : c) x = to_f16(gauss(1.f));
-    std::vector<uint16_t*> dcache = {upload(cache[0]), upload(cache[1])};
-    std::vector<int32_t> cells;
-    for (int i = 0; i < 37; ++i) cells.push_back(std::uniform_int_distribution<int>(0, pos - 1)(rng));
-    cells.push_back(pos - 1);
-    std::vector<float> hid(E);
-    for (float& x : hid) x = gauss(1.f);
-    float* dhid = upload(hid);
-    int32_t* dcells = upload(cells);
-    auto tap = DflyTap::create(d, sel_cap, err);
-    tap->begin_window(pos - 1);
-    tap->hidden(0, dhid, nullptr);
-    tap->selection(4, 0, dcells, (int) cells.size(), nullptr);
-    tap->selection(6, 0, nullptr, -1, nullptr);
-    CHECK(tap->source_row(pos) == 0);
-
-    DflyRunner::Env env;
-    env.w = &w;
-    env.sel_cap = sel_cap;
-    env.embed = [&](int32_t t, float* o) { std::memcpy(o, embed.data() + (size_t) t * E, (size_t) E * 4); return t >= 0 && t < d.vocab; };
-    auto run = DflyRunner::create(env, err);
-    cudaStream_t st = nullptr;
-    CHECK(cudaStreamCreate(&st) == cudaSuccess);
-    CHECK(run != nullptr);
-    if (!run) return;
-
-    for (int n : {1, 3, 7}) {
-        const int32_t anchor = 17;
-        std::vector<const void*> caches = {dcache[0], dcache[1]};
-        const bool began = run->begin(anchor, pos, n, *tap, 0, caches.data(), st, err);
-        if (!began) std::printf("begin 2.1: %s\n", err.c_str());
-        CHECK(began);
-        int32_t ids[7];
-        float conf[7];
-        int made = 0;
-        CHECK(run->finish(ids, conf, made, st, err) && made == n);
-        if (n > 1) {   // need cuts the block before the last draft: the drafts before it and every chance are the same bits
-            CHECK(run->begin(anchor, pos, n, *tap, 0, caches.data(), st, err));
-            int32_t ids2[7];
-            float conf2[7];
-            int asked = 0, made2 = 0;
-            const auto need = [&](const float* c, int j) {
-                CHECK(c == conf2 && j == asked);
-                ++asked;
-                return j < n - 1;
-            };
-            CHECK(run->finish(ids2, conf2, made2, st, err, nullptr, need) && made2 == n - 1 && asked == n);
-            CHECK(std::equal(ids, ids + n - 1, ids2) && std::memcmp(conf, conf2, sizeof(float) * (size_t) n) == 0);
-        }
-
-        // the reference: the same equations in double, n rows (the anchor and n - 1 masks) at pos .. pos + n - 1
-        const int R = n;
-        std::vector<std::vector<double>> X((size_t) R, std::vector<double>((size_t) E));
-        {
-            std::vector<double> e(E), hh(hid.begin(), hid.end()), cat;
-            for (int i = 0; i < E; ++i) e[(size_t) i] = embed[(size_t) anchor * E + i];
-            const auto en = r2.rms(e, r2.f["mtp_fusion.enorm.weight"]), hnv = r2.rms(hh, r2.f["mtp_fusion.hnorm.weight"]);
-            cat = en;
-            cat.insert(cat.end(), hnv.begin(), hnv.end());
-            const auto fused = r2.mv(r2.m["mtp_fusion.eh_proj.weight"], cat);
-            for (int i = 0; i < E; ++i) {
-                const double m = embed[(size_t) d.mask_id * E + i];
-                X[0][(size_t) i] = e[(size_t) i] + r2.f["mtp_fusion.gate"][(size_t) i] * fused[(size_t) i];
-                if (R > 1) X[1][(size_t) i] = m + r2.f["mtp_fusion.gate1"][(size_t) i] * fused[(size_t) i];
-                if (R > 2) X[2][(size_t) i] = m + r2.f["mtp_fusion.gate2"][(size_t) i] * fused[(size_t) i];
-                for (int r = 3; r < R; ++r) X[(size_t) r][(size_t) i] = m;
-            }
-        }
-        for (int l = 0; l < d.layers; ++l) {
-            const std::string p = std::to_string(l) + ".";
-            std::vector<int> rowsel;
-            if (l == 0) rowsel.assign(cells.begin(), cells.end());
-            else for (int i = 0; i < pos; ++i) rowsel.push_back(i);
-            std::vector<std::vector<double>> q((size_t) R), kvr((size_t) R), xn((size_t) R);
-            for (int r = 0; r < R; ++r) {
-                xn[(size_t) r] = r2.rms(X[(size_t) r], r2.f[p + "input_layernorm.weight"]);
-                q[(size_t) r] = r2.mv(r2.m[p + "self_attn.q_b_proj.weight"], r2.rms(r2.mv(r2.m[p + "self_attn.q_a_proj.weight"], xn[(size_t) r]), r2.f[p + "self_attn.q_a_layernorm.weight"]));
-                kvr[(size_t) r] = r2.mv(r2.m[p + "self_attn.kv_a_proj_with_mqa.weight"], xn[(size_t) r]);
-            }
-            std::vector<std::vector<double>> krow((size_t) R);
-            for (int r = 0; r < R; ++r) {
-                std::vector<double> lat(kvr[(size_t) r].begin(), kvr[(size_t) r].begin() + 512);
-                krow[(size_t) r] = r2.rms(lat, r2.f[p + "self_attn.kv_a_layernorm.weight"]);
-                std::vector<double> rp(kvr[(size_t) r].begin() + 512, kvr[(size_t) r].end());
-                Ref::rot(rp.data(), pos + r, d.rope_base);
-                krow[(size_t) r].insert(krow[(size_t) r].end(), rp.begin(), rp.end());
-                for (double& x : krow[(size_t) r]) x = from_f16(to_f16((float) x));
-            }
-            const Mat& kvb = r2.m[p + "self_attn.kv_b_proj.weight"];
-            std::vector<std::vector<double>> vout((size_t) R, std::vector<double>((size_t) H * 256));
-            for (int r = 0; r < R; ++r)
-                for (int h = 0; h < H; ++h) {
-                    std::vector<double> qc(576);
-                    for (int c = 0; c < 512; ++c) {
-                        double s = 0;
-                        for (int dd = 0; dd < 192; ++dd) s += q[(size_t) r][(size_t) h * 256 + dd] * kvb.v[((size_t) h * 448 + dd) * 512 + c];
-                        qc[(size_t) c] = s;
-                    }
-                    std::vector<double> qp(q[(size_t) r].begin() + h * 256 + 192, q[(size_t) r].begin() + h * 256 + 256);
-                    Ref::rot(qp.data(), pos + r, d.rope_base);
-                    std::copy(qp.begin(), qp.end(), qc.begin() + 512);
-                    std::vector<std::vector<double>> rows;
-                    std::vector<double> sc;
-                    for (int c : rowsel) {
-                        std::vector<double> rw(576);
-                        for (int k = 0; k < 576; ++k) rw[(size_t) k] = from_f16(cache[(size_t) l][(size_t) c * 576 + k]);
-                        rows.push_back(rw);
-                    }
-                    for (int b = 0; b <= r; ++b) rows.push_back(krow[(size_t) b]);
-                    const double sink = r2.f[p + "self_attn.learnable_sink_param"][(size_t) h];
-                    double m = sink;
-                    for (auto& rw : rows) {
-                        double s = 0;
-                        for (int c = 0; c < 576; ++c) s += qc[(size_t) c] * rw[(size_t) c];
-                        sc.push_back(s / 16.0);
-                        m = std::max(m, sc.back());
-                    }
-                    double den = std::exp(sink - m);
-                    for (double& s : sc) { s = std::exp(s - m); den += s; }
-                    std::vector<double> ol(512, 0.0);
-                    for (size_t j = 0; j < rows.size(); ++j)
-                        for (int c = 0; c < 512; ++c) ol[(size_t) c] += sc[j] / den * rows[j][(size_t) c];
-                    for (int v = 0; v < 256; ++v) {
-                        double s = 0;
-                        for (int c = 0; c < 512; ++c) s += ol[(size_t) c] * kvb.v[((size_t) h * 448 + 192 + v) * 512 + c];
-                        vout[(size_t) r][(size_t) h * 256 + v] = s;
-                    }
-                }
-            for (int r = 0; r < R; ++r) {
-                const auto g = r2.mv(r2.m[p + "self_attn.linear_gate.weight"], xn[(size_t) r]);
-                for (size_t i = 0; i < g.size(); ++i) vout[(size_t) r][i] *= 1.0 / (1.0 + std::exp(-g[i]));
-                const auto o = r2.rms(r2.mv(r2.m[p + "self_attn.o_proj.weight"], vout[(size_t) r]), r2.f[p + "self_attn.post_proj_norm.weight"]);
-                std::vector<double> x1(E);
-                for (int i = 0; i < E; ++i) x1[(size_t) i] = X[(size_t) r][(size_t) i] + o[(size_t) i];
-                const auto xn2 = r2.rms(x1, r2.f[p + "post_attention_layernorm.weight"]);
-                const auto gg = r2.mv(r2.m[p + "mlp.gate_proj.weight"], xn2), uu = r2.mv(r2.m[p + "mlp.up_proj.weight"], xn2);
-                std::vector<double> hh(gg.size());
-                for (size_t i = 0; i < gg.size(); ++i) hh[i] = gg[i] / (1.0 + std::exp(-gg[i])) * uu[i];
-                const auto dn = r2.mv(r2.m[p + "mlp.down_proj.weight"], hh);
-                for (int i = 0; i < E; ++i) X[(size_t) r][(size_t) i] = x1[(size_t) i] + dn[(size_t) i];
-            }
-        }
-        int32_t prev = anchor;
-        double worst_conf = 0;
-        int checked = 0;
-        for (int j = 0; j < n; ++j) {
-            const auto z = r2.rms(X[(size_t) j], r2.f["final_norm.weight"]);
-            std::vector<double> pe(E);
-            for (int i = 0; i < E; ++i) pe[(size_t) i] = embed[(size_t) prev * E + i];
-            auto cat = r2.rms(z, r2.f["logit_correction.hidden_norm.weight"]);
-            const auto pn = r2.rms(pe, r2.f["logit_correction.embed_norm.weight"]);
-            cat.insert(cat.end(), pn.begin(), pn.end());
-            const auto gg = r2.mv(r2.m["logit_correction.gate_proj.weight"], cat), uu = r2.mv(r2.m["logit_correction.up_proj.weight"], cat);
-            std::vector<double> hh(gg.size());
-            for (size_t i = 0; i < gg.size(); ++i) hh[i] = gg[i] / (1.0 + std::exp(-gg[i])) * uu[i];
-            auto low = r2.mv(r2.m["logit_correction.down_proj.weight"], hh);
-            const double sc = r2.f["logit_correction.slot_scale"][(size_t) j];
-            for (double& x : low) x *= sc;
-            const auto delta = r2.mv(r2.m["logit_correction.out_proj.weight"], low);
-            const auto base = r2.mv(head, z);
-            std::vector<double> lg(base.size());
-            for (size_t i = 0; i < lg.size(); ++i) lg[i] = base[i] + delta[i];
-            const int best = (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
-            double second = -1e300;
-            for (int i = 0; i < (int) lg.size(); ++i) if (i != best) second = std::max(second, lg[(size_t) i]);
-            if (lg[(size_t) best] - second > 1e-3) {
-                ++checked;
-                CHECK(ids[j] == best);
-            }
-            std::vector<double> cin(z.begin(), z.end());
-            cin.insert(cin.end(), low.begin(), low.end());
-            double craw = r2.f["confidence_head.proj.bias"][0];
-            for (size_t i = 0; i < cin.size(); ++i) craw += (double) r2.f["confidence_head.proj.weight"][i] * cin[i];
-            worst_conf = std::max(worst_conf, std::fabs(conf[j] - 1.0 / (1.0 + std::exp(-craw))));
-            prev = ids[j];
-        }
-        std::printf("block DFly2.1 n=%d: %d of %d decisive picks equal, confidence differs by %.2e\n", n, checked, n, worst_conf);
         CHECK(worst_conf < 3e-2);
         CHECK(checked >= n - 1);
     }
@@ -981,8 +874,8 @@ int main() {
     test_kernels();
     test_tap();
     test_screen_miss();
-    test_block();
-    test_block_21();
+    test_block(false);
+    test_block(true);
     if (g_fail) return 1;
     std::printf("dfly_parity: ok\n");
     return 0;

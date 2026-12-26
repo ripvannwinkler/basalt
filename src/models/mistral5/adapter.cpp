@@ -75,6 +75,7 @@ public:
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
+    bool kv_resident_host() const override { return true; }
     // --draft-vocab: the MTP head's tokens; --diag-tensor-link: the tensor pair's link; --ple-row-cache: Engram graft cache
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
         if (row.id == model::Flag::draft_vocab) {
@@ -101,6 +102,14 @@ public:
         }
         if (o.mmap_experts && o.gpu_mode == "tensor") {
             basalt::log::error("basalt mistral5", "--mmap-experts is not supported with --gpu-mode tensor");
+            return 2;
+        }
+        if (o.kv_host_vmm && (o.gpu_mode == "tensor" || o.gpu_mode == "peer")) {
+            basalt::log::error("basalt mistral5", "--kv-resident host is not supported with --gpu-mode %s", o.gpu_mode.c_str());
+            return 2;
+        }
+        if (o.kv_resident > 0) {
+            basalt::log::error("basalt mistral5", "--kv-resident %lld: mistral5 supports 0 or host", (long long) o.kv_resident);
             return 2;
         }
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it

@@ -257,6 +257,8 @@ public:
     int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
     int64_t prompt_checkpoint_rows() const override { return m_.cut().split() ? 0 : m_.flags().prompt_cache_every; }
     int prefill_beside_rows() const override { return 1; }
+    // an STQ chunk's layers compute long for their tokens while the windows wait on memory: small steps overlap the two
+    int64_t beside_step_tokens() const override { return m_.pack().has_stq ? 256 : model::kStepTokens; }
     uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
     bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
     void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
@@ -268,6 +270,7 @@ public:
 private:
     model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
     void clear_graphs();
+    void evict_graphs(uint64_t keep_bucket);
     static model::Result stale() {
         return {model::Status::Error, "museglimmer: a failed read left the conversation's state unknown: start it over or restore a checkpoint"};
     }
@@ -307,10 +310,10 @@ private:
     // [split] split_forward.cpp: the session's part of the split, a window's graphs over the cards (`key`: the window's
     // shape, or the batch's composition from view_), a prompt chunk's or a picture's rows over the cards' prompt paths
     bool split_init(std::string& err);
-    bool split_window(int rows, int head, float* logits, uint64_t shape, std::string& err, int64_t dma_prefix = 0,
-                      bool share = false);
-    void split_card_body(int card, int rows, int64_t dma_prefix, SplitGraph* share);
-    void split_main_body(int rows, int64_t dma_prefix, SplitGraph* share);
+    bool split_window(int rows, int head, float* logits, uint64_t shape, std::string& err, bool tree = false,
+                      int64_t dma_prefix = 0, bool share = false);
+    void split_card_body(int card, int rows, bool tree, int64_t dma_prefix, SplitGraph* share);
+    void split_main_body(int rows, bool tree, int64_t dma_prefix, SplitGraph* share);
     // split_heads.cpp
     bool prepare_heads(int64_t pos);
     void capture_heads(SplitGraph& graph, const Attn& a, int layer, int rows, cudaStream_t stream);
@@ -338,6 +341,7 @@ private:
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: tree, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
+    std::set<uint64_t> nocapture_;                     // the shapes whose graph found no device memory: direct until the next request
     std::map<uint64_t, std::vector<SplitGraph>> split_graphs_;   // [split] by window shape, including the optional head
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;
