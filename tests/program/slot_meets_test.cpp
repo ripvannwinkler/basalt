@@ -124,7 +124,7 @@ void test_slot_meets_turn() {
         make_cp(ConvCheckpoint::kRoot, {1, 2}),
         make_cp(ConvCheckpoint::kTurnEnd, {1, 2, 3, 4}),
     };
-    auto mc = rt.slot_meets({1, 2, 3, 4, 9}, /*media=*/false);
+    auto mc = rt.slot_meets({1, 2, 3, 4, 9}, /*media=*/false, 0);
     CHECK(mc[3].match == 4 && mc[3].held == 6 && mc[3].turn);
 
     // 6. A checkpoint whose ids were cut into other pieces than the prompt's tokenizer: same bytes, respelled.
@@ -137,9 +137,9 @@ void test_slot_meets_turn() {
         make_cp(ConvCheckpoint::kRoot, {0}),
         make_cp(ConvCheckpoint::kTurnEnd, {0, 1, 2, 4}),
     };
-    auto mr2 = rt.slot_meets({0, 3, 4, 5, 5}, /*media=*/false);
+    auto mr2 = rt.slot_meets({0, 3, 4, 5, 5}, /*media=*/false, 0);
     CHECK(mr2[4].match == 4 && mr2[4].held == 7 && mr2[4].turn);
-    auto mmr = rt.slot_meets({0, 3, 4, 5, 5}, /*media=*/true);
+    auto mmr = rt.slot_meets({0, 3, 4, 5, 5}, /*media=*/true, 0);
     CHECK(mmr[4].match == 1 && !mmr[4].turn);
 }
 

@@ -213,8 +213,8 @@ bool Session::split_window(int rows, int head, float* logits, uint64_t shape, st
             if (c == n) {
                 split_head_body(rows, head, logits);
             } else {
-                if (c > 0) split_card_body(c, rows, dma_prefix, nullptr);
-                else split_main_body(rows, dma_prefix, nullptr);
+                if (c > 0) split_card_body(c, rows, tree, dma_prefix, nullptr);
+                else split_main_body(rows, tree, dma_prefix, nullptr);
                 const auto e = cudaEventRecord(sp.cards[(size_t) c].done, st);
                 if (e != cudaSuccess) {
                     err = std::string("split event record: ") + cudaGetErrorString(e);
